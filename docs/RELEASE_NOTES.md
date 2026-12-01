@@ -1,5 +1,12 @@
 # Release Notes
 
+## v1.0
+
+- feat: experimental regex support behind `-r`/`--regex`, covering `.`, character classes, `*`/`+`/`?`, groups and alternation, `^`/`$` line anchors, and `\d`/`\w`/`\s` escapes
+- perf: dedicated fast paths for repeated classes, fixed-length patterns, and literal alternations, with a Thompson NFA + Pike VM fallback that cannot backtrack exponentially
+- bench: add regex search scenarios to `huntclaw_bench.py`
+
+
 ## v0.9
 
 - fix: -l printed the same line twice when it had more than one match on it

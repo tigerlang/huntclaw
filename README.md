@@ -93,6 +93,9 @@ huntclaw -p --max-depth 1 TODO .          # only scan the top-level directory
 huntclaw -p --stats-only TODO . | jq      # JSON summary for scripting
 huntclaw -b foo bar .                     # back up each file to .bak before replacing
 huntclaw init                             # scaffold a .huntclaw-rc template
+huntclaw -r -p '\d+' src/                 # regex search for numbers
+huntclaw -r '^old' 'new' .                # regex replace at line starts
+huntclaw -r -p '(TODO|FIXME)' .           # regex alternation
 ```
 
 Options:
@@ -101,6 +104,7 @@ Options:
 |---|---|
 | `-p, --pattern-only` | search only, don't replace |
 | `-i, --ignore-case` | case-insensitive match |
+| `-r, --regex` | treat the pattern as a regex (experimental) |
 | `-n, --dry-run` | report what would change, write nothing |
 | `-e, --ext <ext>` | restrict to files with this extension (repeatable) |
 | `-q, --quiet` | suppress per-file lines, keep the summary |
@@ -117,7 +121,42 @@ Options:
 huntclaw skips binary files automatically and ignores `.git`, `node_modules`,
 `.zig-cache`, `zig-out`, `target`, `.svn`, `.hg` when walking directories
 unless `-n-s-l`/`--no-skip-list` is set. Matching is literal substring
-matching, not regex — that's part of why it's fast.
+matching by default — that's part of why it's fast. `-r`/`--regex` opts into
+the experimental regex engine described below.
+
+## Regex (experimental)
+
+`-r`/`--regex` switches the pattern from literal substring matching to a
+small engine covering the six constructs used by nearly all one-line search
+patterns:
+
+- `.` — any byte except newline
+- `[...]` — character classes, ranges, and negation (`[a-z]`, `[^0-9]`)
+- `*`, `+`, `?` — greedy zero-or-more, one-or-more, and optional
+- `( )`, `|` — groups and alternation
+- `^`, `$` — start-of-line and end-of-line anchors
+- `\d`, `\w`, `\s` (plus `\D`, `\W`, `\S`) — ASCII digit, word, and
+  whitespace classes; a backslash also escapes any metacharacter
+
+Matching is ASCII. Patterns compile to a Thompson NFA and run on a Pike VM,
+so there is no backtracking and no pathological blow-up. Common shapes take
+dedicated fast paths: single-class repetition (`\w+`, `[A-Z]+`), fixed-length
+patterns (`T.RGET`, `^TARGET`), and literal alternations. Everything else is
+narrowed with a first-byte set before the VM runs.
+
+Regex search, same datasets and methodology as the table above, best of 25:
+
+| Scenario | huntclaw -r | ripgrep |
+|---|---|---|
+| large, `\w+` | 117.12 | 864.48 |
+| large, `[A-Z]+` | 111.47 | 141.49 |
+| large, `T.RGET` | 50.28 | 70.49 |
+| large, `zebra\|orange\|TARGET` | 188.64 | 114.22 |
+| sparse, `^TARGET` | 18.89 | 13.78 |
+
+huntclaw is faster on word-token, uppercase-run, and wildcard searches;
+ripgrep is faster on literal alternation and the sparse anchored case. The
+literal path remains the fastest option.
 
 ## How it's fast
 
