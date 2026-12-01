@@ -143,4 +143,4 @@ matching, not regex — that's part of why it's fast.
 
 
 # About AI
-  Artificial intelligencevis used in the development of the project (AI-assisted). AI does not write all the code.
+  Artificial intelligence is used in the development of the project (AI-assisted). AI does not write all the code.
