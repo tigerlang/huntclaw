@@ -1,8 +1,10 @@
 const std = @import("std");
+const regex = @import("regex.zig");
 
 pub const Options = struct {
     pattern_only: bool = false,
     ignore_case: bool = false,
+    regex: bool = false,
     dry_run: bool = false,
     quiet: bool = false,
     no_skip_list: bool = false,
@@ -47,6 +49,42 @@ const lane_count = std.simd.suggestVectorLength(u8) orelse 16;
 const Lane = @Vector(lane_count, u8);
 const Mask = std.meta.Int(.unsigned, lane_count);
 
+pub const Span = regex.Span;
+
+pub const Compiled = struct {
+    pattern: []const u8,
+    ignore_case: bool,
+    regex: ?regex.Regex = null,
+    skip: [256]usize = undefined,
+    first_lower: u8 = 0,
+    last_lower: u8 = 0,
+
+    pub fn init(gpa: std.mem.Allocator, pattern: []const u8, ignore_case: bool, use_regex: bool) !Compiled {
+        var compiled = Compiled{ .pattern = pattern, .ignore_case = ignore_case };
+        if (use_regex) {
+            compiled.regex = try regex.Regex.compile(gpa, pattern, ignore_case);
+            return compiled;
+        }
+
+        const n = pattern.len;
+        for (&compiled.skip) |*s| s.* = n;
+        if (n > 0) {
+            var i: usize = 0;
+            while (i < n - 1) : (i += 1) {
+                const c = if (ignore_case) lower(pattern[i]) else pattern[i];
+                compiled.skip[c] = n - 1 - i;
+            }
+        }
+        compiled.first_lower = if (n > 0) (if (ignore_case) lower(pattern[0]) else pattern[0]) else 0;
+        compiled.last_lower = if (n > 0) (if (ignore_case) lower(pattern[n - 1]) else pattern[n - 1]) else 0;
+        return compiled;
+    }
+
+    pub fn deinit(self: *Compiled) void {
+        if (self.regex) |*r| r.deinit();
+    }
+};
+
 // two-byte SIMD prefilter (first+last of pattern) narrows candidates before
 // the scalar BMH verification runs, cutting false positives on sparse data.
 // Walks every set bit within a vector before advancing to the next block,
@@ -70,86 +108,94 @@ fn scanLanes(haystack: []const u8, pos: usize, first: u8, last: u8, offset: usiz
     return null;
 }
 
-// Boyer-Moore-Horspool with a 256-entry skip table, SIMD-prefiltered scan.
 pub const Matcher = struct {
-    pattern: []const u8,
-    skip: [256]usize,
-    ignore_case: bool,
-    first_lower: u8,
-    last_lower: u8,
+    compiled: *const Compiled,
+    scratch: regex.Scratch = undefined,
+    has_scratch: bool = false,
 
-    pub fn init(pattern: []const u8, ignore_case: bool) Matcher {
-        var m = Matcher{
-            .pattern = pattern,
-            .skip = undefined,
-            .ignore_case = ignore_case,
-            .first_lower = if (pattern.len > 0) (if (ignore_case) lower(pattern[0]) else pattern[0]) else 0,
-            .last_lower = if (pattern.len > 0) (if (ignore_case) lower(pattern[pattern.len - 1]) else pattern[pattern.len - 1]) else 0,
-        };
-        const n = pattern.len;
-        for (&m.skip) |*s| s.* = n;
-        if (n > 0) {
-            var i: usize = 0;
-            while (i < n - 1) : (i += 1) {
-                const c = if (ignore_case) lower(pattern[i]) else pattern[i];
-                m.skip[c] = n - 1 - i;
-            }
+    pub fn init(gpa: std.mem.Allocator, compiled: *const Compiled) !Matcher {
+        var matcher = Matcher{ .compiled = compiled };
+        if (compiled.regex) |*r| {
+            matcher.scratch = try regex.Scratch.init(gpa, r.prog.len);
+            matcher.has_scratch = true;
         }
-        return m;
+        return matcher;
+    }
+
+    pub fn deinit(self: *Matcher) void {
+        if (self.has_scratch) self.scratch.deinit();
     }
 
     fn verify(self: *const Matcher, haystack: []const u8, pos: usize) bool {
+        const pattern = self.compiled.pattern;
         var j: usize = 1;
-        while (j + 1 < self.pattern.len) : (j += 1) {
-            if (!eqCase(haystack[pos + j], self.pattern[j], self.ignore_case)) return false;
+        while (j + 1 < pattern.len) : (j += 1) {
+            if (!eqCase(haystack[pos + j], pattern[j], self.compiled.ignore_case)) return false;
         }
         return true;
     }
 
     // case-sensitive single-byte pattern and case-insensitive paths fall back
     // to scalar BMH; the case-sensitive multi-byte path gets the SIMD prefilter.
-    pub fn find(self: *const Matcher, haystack: []const u8, from: usize) ?usize {
-        const n = self.pattern.len;
-        if (n == 0 or n > haystack.len) return null;
-        if (self.ignore_case or n < 2) return self.findScalar(haystack, from);
+    fn findLiteral(self: *const Matcher, haystack: []const u8, from: usize) ?usize {
+        const compiled = self.compiled;
+        const n = compiled.pattern.len;
+        if (n == 0 or n > haystack.len or from > haystack.len) return null;
+        if (compiled.ignore_case or n < 2) return self.findScalar(haystack, from);
 
         const offset = n - 1;
         const simd_limit = if (haystack.len >= offset + lane_count) haystack.len - offset - lane_count + 1 else from;
         if (from < simd_limit) {
-            if (scanLanes(haystack, from, self.first_lower, self.last_lower, offset, self)) |cand| return cand;
+            if (scanLanes(haystack, from, compiled.first_lower, compiled.last_lower, offset, self)) |cand| return cand;
         }
         return self.findScalar(haystack, @max(simd_limit, from));
     }
 
     fn findScalar(self: *const Matcher, haystack: []const u8, from: usize) ?usize {
-        const n = self.pattern.len;
+        const compiled = self.compiled;
+        const n = compiled.pattern.len;
         var pos = from;
         const last = n - 1;
-        const last_c = self.last_lower;
+        const last_c = compiled.last_lower;
         while (pos + n <= haystack.len) {
-            const hc = if (self.ignore_case) lower(haystack[pos + last]) else haystack[pos + last];
+            const hc = if (compiled.ignore_case) lower(haystack[pos + last]) else haystack[pos + last];
             if (hc == last_c) {
                 var j: usize = 0;
                 var ok = true;
                 while (j < n) : (j += 1) {
-                    if (!eqCase(haystack[pos + j], self.pattern[j], self.ignore_case)) {
+                    if (!eqCase(haystack[pos + j], compiled.pattern[j], compiled.ignore_case)) {
                         ok = false;
                         break;
                     }
                 }
                 if (ok) return pos;
             }
-            pos += self.skip[hc];
+            pos += compiled.skip[hc];
         }
         return null;
     }
 
-    pub fn count(self: *const Matcher, haystack: []const u8) usize {
+    pub fn findSpan(self: *Matcher, haystack: []const u8, from: usize) ?Span {
+        if (self.compiled.regex) |*r| return r.find(&self.scratch, haystack, from);
+        const idx = self.findLiteral(haystack, from) orelse return null;
+        return .{ .start = idx, .end = idx + self.compiled.pattern.len };
+    }
+
+    pub fn find(self: *Matcher, haystack: []const u8, from: usize) ?usize {
+        const span = self.findSpan(haystack, from) orelse return null;
+        return span.start;
+    }
+
+    pub fn count(self: *Matcher, haystack: []const u8) usize {
+        if (self.compiled.regex) |*r| {
+            if (r.countRun(haystack)) |n| return n;
+        }
         var n: usize = 0;
         var pos: usize = 0;
-        while (self.find(haystack, pos)) |idx| {
+        while (self.findSpan(haystack, pos)) |span| {
             n += 1;
-            pos = idx + self.pattern.len;
+            pos = if (span.end > span.start) span.end else span.end + 1;
+            if (pos > haystack.len) break;
         }
         return n;
     }
@@ -157,27 +203,42 @@ pub const Matcher = struct {
 
 pub const Result = struct {
     output: []u8,
+    buffer: []u8,
     matches: usize,
+
+    pub fn deinit(self: *const Result, allocator: std.mem.Allocator) void {
+        allocator.free(self.buffer);
+    }
 };
 
-// builds replaced output into caller-owned buffer, allocator picked by caller
-pub fn replaceAll(allocator: std.mem.Allocator, haystack: []const u8, matcher: *const Matcher, replacement: []const u8) !Result {
-    const pat_len = matcher.pattern.len;
-    if (pat_len == 0) return .{ .output = try allocator.dupe(u8, haystack), .matches = 0 };
+fn ensureCapacity(allocator: std.mem.Allocator, out: *[]u8, needed: usize) !void {
+    if (needed <= out.len) return;
+    const new_cap = @max(needed, out.len + (out.len >> 1) + 64);
+    out.* = try allocator.realloc(out.*, new_cap);
+}
 
-    const first = matcher.find(haystack, 0) orelse return .{ .output = try allocator.dupe(u8, haystack), .matches = 0 };
+// builds replaced output into caller-owned buffer, allocator picked by caller
+pub fn replaceAll(allocator: std.mem.Allocator, haystack: []const u8, matcher: *Matcher, replacement: []const u8) !Result {
+    const compiled = matcher.compiled;
+    const pat_len = compiled.pattern.len;
+    const is_regex = compiled.regex != null;
+    if (pat_len == 0 and !is_regex) {
+        const dup = try allocator.dupe(u8, haystack);
+        return .{ .output = dup, .buffer = dup, .matches = 0 };
+    }
+
+    const first = matcher.findSpan(haystack, 0) orelse {
+        const dup = try allocator.dupe(u8, haystack);
+        return .{ .output = dup, .buffer = dup, .matches = 0 };
+    };
 
     // single pass: grow into a spare-capacity buffer, geometric doubling on overflow.
-    // when the replacement is no longer than the pattern, the output can only
-    // shrink or stay the same size no matter how many matches there are, so
-    // sizing the buffer for one match is always enough — no realloc, ever.
-    // when the replacement is longer, the output can grow without bound as
-    // matches pile up, and a realloc big enough to hold the whole file is far
-    // more expensive than the padding it was meant to avoid, so that case
-    // keeps the original generous headroom instead of gambling on a guess.
-    const one_match_size = haystack.len - pat_len + replacement.len;
-    const initial_size = if (replacement.len <= pat_len)
-        one_match_size + 64
+    // when the replacement is no longer than the pattern and the match is literal,
+    // the output can only shrink or stay the same size no matter how many matches
+    // there are, so sizing the buffer for one match is always enough — no realloc,
+    // ever. regex matches have variable length, so they take the generous path.
+    const initial_size = if (!is_regex and replacement.len <= pat_len)
+        haystack.len - pat_len + replacement.len + 64
     else
         haystack.len + (haystack.len >> 2) + replacement.len + 64;
     var out = try allocator.alloc(u8, initial_size);
@@ -186,26 +247,39 @@ pub fn replaceAll(allocator: std.mem.Allocator, haystack: []const u8, matcher: *
     var src: usize = 0;
     var dst: usize = 0;
     var found: usize = 0;
-    var next: ?usize = first;
-    while (next) |idx| {
-        const chunk = haystack[src..idx];
-        const needed = dst + chunk.len + replacement.len;
-        if (needed > out.len) {
-            const new_cap = @max(needed, out.len + (out.len >> 1) + 64);
-            out = try allocator.realloc(out, new_cap);
-        }
+    var search_from: usize = 0;
+    var next: ?Span = first;
+    while (next) |span| {
+        const chunk = haystack[src..span.start];
+        try ensureCapacity(allocator, &out, dst + chunk.len + replacement.len);
         @memcpy(out[dst .. dst + chunk.len], chunk);
         dst += chunk.len;
         @memcpy(out[dst .. dst + replacement.len], replacement);
         dst += replacement.len;
-        src = idx + pat_len;
         found += 1;
-        next = matcher.find(haystack, src);
+
+        if (span.end == span.start) {
+            if (span.end < haystack.len) {
+                try ensureCapacity(allocator, &out, dst + 1);
+                out[dst] = haystack[span.end];
+                dst += 1;
+                src = span.end + 1;
+                search_from = span.end + 1;
+            } else {
+                src = span.end;
+                search_from = haystack.len + 1;
+            }
+        } else {
+            src = span.end;
+            search_from = span.end;
+        }
+        next = matcher.findSpan(haystack, search_from);
     }
+
     const tail = haystack[src..];
-    if (dst + tail.len > out.len) out = try allocator.realloc(out, dst + tail.len);
+    try ensureCapacity(allocator, &out, dst + tail.len);
     @memcpy(out[dst .. dst + tail.len], tail);
     dst += tail.len;
 
-    return .{ .output = out[0..dst], .matches = found };
+    return .{ .output = out[0..dst], .buffer = out, .matches = found };
 }
