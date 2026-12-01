@@ -140,3 +140,7 @@ matching, not regex — that's part of why it's fast.
   close to linearly on large trees.
 - Atomic counters for stats instead of a lock, since increments happen far
   more often than the summary is read.
+
+
+# About AI
+  Artificial intelligencevis used in the development of the project (AI-assisted). AI does not write all the code.
