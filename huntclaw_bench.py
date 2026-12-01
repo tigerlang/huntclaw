@@ -143,6 +143,43 @@ def run_search(rows):
     r = bench("GNU grep -c", [GREP, "-c", "TARGET", f"{BASE}/dense/data.txt"])
     rows.append(("search-dense", "GNU grep", r["min"]))
 
+def run_regex(rows):
+    print("=" * 100)
+    print("REGEX SEARCH (huntclaw -r vs ripgrep)")
+    print("=" * 100)
+
+    print("\n-- large: word tokens (\\w+) --")
+    r = bench("huntclaw -r -p -q", [HC, "-r", "-p", "-q", r"\w+", f"{BASE}/large/data.txt"])
+    rows.append(("regex-word", "huntclaw", r["min"]))
+    r = bench("ripgrep --count-matches", [RG, "--null-data", "--no-unicode", "--count-matches", r"\w+", f"{BASE}/large/data.txt"])
+    rows.append(("regex-word", "ripgrep", r["min"]))
+
+    print("\n-- large: uppercase runs ([A-Z]+) --")
+    r = bench("huntclaw -r -p -q", [HC, "-r", "-p", "-q", "[A-Z]+", f"{BASE}/large/data.txt"])
+    rows.append(("regex-upper", "huntclaw", r["min"]))
+    r = bench("ripgrep --count-matches", [RG, "--null-data", "--count-matches", "[A-Z]+", f"{BASE}/large/data.txt"])
+    rows.append(("regex-upper", "ripgrep", r["min"]))
+
+    print("\n-- large: single-char wildcard (T.RGET) --")
+    r = bench("huntclaw -r -p -q", [HC, "-r", "-p", "-q", r"T.RGET", f"{BASE}/large/data.txt"])
+    rows.append(("regex-dot", "huntclaw", r["min"]))
+    r = bench("ripgrep --count-matches", [RG, "--null-data", "--count-matches", r"T.RGET", f"{BASE}/large/data.txt"])
+    rows.append(("regex-dot", "ripgrep", r["min"]))
+
+    print("\n-- large: alternation (zebra|orange|TARGET) --")
+    pattern = "zebra|orange|TARGET"
+    r = bench("huntclaw -r -p -q", [HC, "-r", "-p", "-q", pattern, f"{BASE}/large/data.txt"])
+    rows.append(("regex-alt", "huntclaw", r["min"]))
+    r = bench("ripgrep --count-matches", [RG, "--null-data", "--count-matches", pattern, f"{BASE}/large/data.txt"])
+    rows.append(("regex-alt", "ripgrep", r["min"]))
+
+    print("\n-- sparse: line anchor (^TARGET) --")
+    r = bench("huntclaw -r -p -q", [HC, "-r", "-p", "-q", "^TARGET", f"{BASE}/sparse/data.txt"])
+    rows.append(("regex-anchor", "huntclaw", r["min"]))
+    r = bench("ripgrep --count-matches", [RG, "--null-data", "--count-matches", "^TARGET", f"{BASE}/sparse/data.txt"])
+    rows.append(("regex-anchor", "ripgrep", r["min"]))
+
+
 def run_replace(rows):
     print("=" * 100)
     print("REPLACE")
@@ -215,6 +252,11 @@ def print_leaderboard(rows):
         "replace-large": "replace large file",
         "replace-many": "replace many files",
         "replace-dense": "replace dense matches",
+        "regex-word": "regex word tokens",
+        "regex-upper": "regex uppercase runs",
+        "regex-dot": "regex wildcard",
+        "regex-alt": "regex alternation",
+        "regex-anchor": "regex line anchor",
     }
     order = list(labels.keys())
 
@@ -224,6 +266,8 @@ def print_leaderboard(rows):
 
     wins = defaultdict(int)
     for cat in order:
+        if cat not in cats:
+            continue
         items = sorted(cats[cat], key=lambda x: x[1])
         winner = items[0]
         wins[winner[0]] += 1
@@ -243,6 +287,7 @@ def main():
 
     rows = []
     run_search(rows)
+    run_regex(rows)
     run_replace(rows)
     print_leaderboard(rows)
 

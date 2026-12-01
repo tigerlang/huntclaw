@@ -1,0 +1,1179 @@
+const std = @import("std");
+
+const Error = error{ InvalidRegex, OutOfMemory };
+
+inline fn lower(c: u8) u8 {
+    return if (c >= 'A' and c <= 'Z') c + 32 else c;
+}
+
+pub const Span = struct {
+    start: usize,
+    end: usize,
+};
+
+const Class = [32]u8;
+
+const empty_set: Class = [_]u8{0} ** 32;
+const all_set: Class = [_]u8{0xff} ** 32;
+
+inline fn emptyClass() Class {
+    return empty_set;
+}
+
+inline fn setAdd(set: *Class, c: u8) void {
+    set[c >> 3] |= @as(u8, 1) << @intCast(c & 7);
+}
+
+inline fn setHas(set: *const Class, c: u8) bool {
+    return (set[c >> 3] & (@as(u8, 1) << @intCast(c & 7))) != 0;
+}
+
+inline fn setDel(set: *Class, c: u8) void {
+    set[c >> 3] &= ~(@as(u8, 1) << @intCast(c & 7));
+}
+
+inline fn setAddRange(set: *Class, lo: u8, hi: u8) void {
+    var c: usize = lo;
+    while (c <= hi) : (c += 1) setAdd(set, @intCast(c));
+}
+
+inline fn setAddCase(set: *Class, c: u8) void {
+    setAdd(set, c);
+    if (c >= 'a' and c <= 'z') {
+        setAdd(set, c - 32);
+    } else if (c >= 'A' and c <= 'Z') {
+        setAdd(set, c + 32);
+    }
+}
+
+inline fn setAddRangeCase(set: *Class, lo: u8, hi: u8, ci: bool) void {
+    var c: usize = lo;
+    while (c <= hi) : (c += 1) {
+        if (ci) setAddCase(set, @intCast(c)) else setAdd(set, @intCast(c));
+    }
+}
+
+inline fn setUnion(dst: *Class, src: Class) void {
+    for (dst, src) |*d, s| d.* |= s;
+}
+
+inline fn setNegate(set: *Class) void {
+    for (set) |*b| b.* = ~b.*;
+}
+
+const digit_set: Class = blk: {
+    var set = empty_set;
+    setAddRange(&set, '0', '9');
+    break :blk set;
+};
+
+const word_set: Class = blk: {
+    var set = empty_set;
+    setAddRange(&set, 'a', 'z');
+    setAddRange(&set, 'A', 'Z');
+    setAddRange(&set, '0', '9');
+    setAdd(&set, '_');
+    break :blk set;
+};
+
+const space_set: Class = blk: {
+    var set = empty_set;
+    for ([_]u8{ ' ', '\t', '\n', '\r', 0x0b, 0x0c }) |c| setAdd(&set, c);
+    break :blk set;
+};
+
+const digit_neg: Class = blk: {
+    var set = digit_set;
+    setNegate(&set);
+    break :blk set;
+};
+
+const word_neg: Class = blk: {
+    var set = word_set;
+    setNegate(&set);
+    break :blk set;
+};
+
+const space_neg: Class = blk: {
+    var set = space_set;
+    setNegate(&set);
+    break :blk set;
+};
+
+const any_set: Class = blk: {
+    var set = all_set;
+    setDel(&set, '\n');
+    break :blk set;
+};
+
+const Node = union(enum) {
+    empty,
+    literal: u8,
+    any,
+    class: Class,
+    concat: struct { a: *Node, b: *Node },
+    alt: struct { a: *Node, b: *Node },
+    star: *Node,
+    plus: *Node,
+    opt: *Node,
+    begin,
+    end,
+};
+
+const Elem = union(enum) {
+    set: Class,
+    ch: u8,
+};
+
+const Info = struct {
+    first: Class,
+    nullable: bool,
+};
+
+fn analyze(node: *const Node, ignore_case: bool) Info {
+    switch (node.*) {
+        .empty, .begin, .end => return .{ .first = emptyClass(), .nullable = true },
+        .literal => |c| {
+            var set = emptyClass();
+            if (ignore_case) setAddCase(&set, c) else setAdd(&set, c);
+            return .{ .first = set, .nullable = false };
+        },
+        .any => return .{ .first = any_set, .nullable = false },
+        .class => |set| return .{ .first = set, .nullable = false },
+        .concat => |cc| {
+            const a = analyze(cc.a, ignore_case);
+            const b = analyze(cc.b, ignore_case);
+            if (!a.nullable) return .{ .first = a.first, .nullable = false };
+            var set = a.first;
+            setUnion(&set, b.first);
+            return .{ .first = set, .nullable = b.nullable };
+        },
+        .alt => |aa| {
+            const a = analyze(aa.a, ignore_case);
+            const b = analyze(aa.b, ignore_case);
+            var set = a.first;
+            setUnion(&set, b.first);
+            return .{ .first = set, .nullable = a.nullable or b.nullable };
+        },
+        .star => |child| {
+            const c = analyze(child, ignore_case);
+            return .{ .first = c.first, .nullable = true };
+        },
+        .opt => |child| {
+            const c = analyze(child, ignore_case);
+            return .{ .first = c.first, .nullable = true };
+        },
+        .plus => |child| {
+            const c = analyze(child, ignore_case);
+            return .{ .first = c.first, .nullable = c.nullable };
+        },
+    }
+}
+
+fn setSingle(set: *const Class) ?u8 {
+    var found: ?u8 = null;
+    var i: usize = 0;
+    while (i < 256) : (i += 1) {
+        if (!setHas(set, @intCast(i))) continue;
+        if (found != null) return null;
+        found = @intCast(i);
+    }
+    return found;
+}
+
+const Parser = struct {
+    pattern: []const u8,
+    pos: usize = 0,
+    ignore_case: bool,
+    arena: std.mem.Allocator,
+
+    fn make(self: *Parser, node: Node) Error!*Node {
+        const n = try self.arena.create(Node);
+        n.* = node;
+        return n;
+    }
+
+    fn parse(self: *Parser) Error!*Node {
+        const node = try self.parseAlt();
+        if (self.pos != self.pattern.len) return error.InvalidRegex;
+        return node;
+    }
+
+    fn parseAlt(self: *Parser) Error!*Node {
+        var node = try self.parseConcat();
+        while (self.pos < self.pattern.len and self.pattern[self.pos] == '|') {
+            self.pos += 1;
+            const rhs = try self.parseConcat();
+            node = try self.make(.{ .alt = .{ .a = node, .b = rhs } });
+        }
+        return node;
+    }
+
+    fn parseConcat(self: *Parser) Error!*Node {
+        var parts = std.ArrayList(*Node).empty;
+        defer parts.deinit(self.arena);
+        while (self.pos < self.pattern.len) {
+            const c = self.pattern[self.pos];
+            if (c == '|' or c == ')') break;
+            try parts.append(self.arena, try self.parseRepeat());
+        }
+        if (parts.items.len == 0) return self.make(.empty);
+        var node = parts.items[0];
+        for (parts.items[1..]) |part| node = try self.make(.{ .concat = .{ .a = node, .b = part } });
+        return node;
+    }
+
+    fn parseRepeat(self: *Parser) Error!*Node {
+        var node = try self.parseAtom();
+        while (self.pos < self.pattern.len) {
+            switch (self.pattern[self.pos]) {
+                '*' => {
+                    self.pos += 1;
+                    node = try self.make(.{ .star = node });
+                },
+                '+' => {
+                    self.pos += 1;
+                    node = try self.make(.{ .plus = node });
+                },
+                '?' => {
+                    self.pos += 1;
+                    node = try self.make(.{ .opt = node });
+                },
+                else => break,
+            }
+        }
+        return node;
+    }
+
+    fn parseAtom(self: *Parser) Error!*Node {
+        if (self.pos >= self.pattern.len) return error.InvalidRegex;
+        const c = self.pattern[self.pos];
+        self.pos += 1;
+        switch (c) {
+            '(' => {
+                const inner = try self.parseAlt();
+                if (self.pos >= self.pattern.len or self.pattern[self.pos] != ')') return error.InvalidRegex;
+                self.pos += 1;
+                return inner;
+            },
+            '[' => return self.parseClass(),
+            '.' => return self.make(.any),
+            '^' => return self.make(.begin),
+            '$' => return self.make(.end),
+            '\\' => return self.parseEscape(),
+            '*', '+', '?' => return error.InvalidRegex,
+            else => return self.make(.{ .literal = c }),
+        }
+    }
+
+    fn parseEscape(self: *Parser) Error!*Node {
+        if (self.pos >= self.pattern.len) return error.InvalidRegex;
+        const c = self.pattern[self.pos];
+        self.pos += 1;
+        return switch (c) {
+            'd' => self.make(.{ .class = digit_set }),
+            'D' => self.make(.{ .class = digit_neg }),
+            'w' => self.make(.{ .class = word_set }),
+            'W' => self.make(.{ .class = word_neg }),
+            's' => self.make(.{ .class = space_set }),
+            'S' => self.make(.{ .class = space_neg }),
+            'n' => self.make(.{ .literal = '\n' }),
+            't' => self.make(.{ .literal = '\t' }),
+            'r' => self.make(.{ .literal = '\r' }),
+            else => self.make(.{ .literal = c }),
+        };
+    }
+
+    fn readElem(self: *Parser) Error!Elem {
+        const c = self.pattern[self.pos];
+        if (c != '\\') {
+            self.pos += 1;
+            return .{ .ch = c };
+        }
+        self.pos += 1;
+        if (self.pos >= self.pattern.len) return error.InvalidRegex;
+        const e = self.pattern[self.pos];
+        self.pos += 1;
+        return switch (e) {
+            'd' => .{ .set = digit_set },
+            'D' => .{ .set = digit_neg },
+            'w' => .{ .set = word_set },
+            'W' => .{ .set = word_neg },
+            's' => .{ .set = space_set },
+            'S' => .{ .set = space_neg },
+            'n' => .{ .ch = '\n' },
+            't' => .{ .ch = '\t' },
+            'r' => .{ .ch = '\r' },
+            else => .{ .ch = e },
+        };
+    }
+
+    fn parseClass(self: *Parser) Error!*Node {
+        var set = emptyClass();
+        var negate = false;
+        if (self.pos < self.pattern.len and self.pattern[self.pos] == '^') {
+            negate = true;
+            self.pos += 1;
+        }
+        var first = true;
+        while (self.pos < self.pattern.len) {
+            if (self.pattern[self.pos] == ']' and !first) {
+                self.pos += 1;
+                if (negate) setNegate(&set);
+                return self.make(.{ .class = set });
+            }
+            first = false;
+            const lo = try self.readElem();
+            if (self.pos + 1 < self.pattern.len and self.pattern[self.pos] == '-' and self.pattern[self.pos + 1] != ']') {
+                self.pos += 1;
+                const hi = try self.readElem();
+                const lc = switch (lo) {
+                    .ch => |c| c,
+                    else => return error.InvalidRegex,
+                };
+                const hc = switch (hi) {
+                    .ch => |c| c,
+                    else => return error.InvalidRegex,
+                };
+                if (hc < lc) return error.InvalidRegex;
+                setAddRangeCase(&set, lc, hc, self.ignore_case);
+            } else switch (lo) {
+                .ch => |c| if (self.ignore_case) setAddCase(&set, c) else setAdd(&set, c),
+                .set => |s| setUnion(&set, s),
+            }
+        }
+        return error.InvalidRegex;
+    }
+};
+
+const Literal = struct {
+    text: []const u8,
+};
+
+const AtomKind = enum { literal, any, class };
+
+const Atom = struct {
+    kind: AtomKind,
+    byte: u8 = 0,
+    set: Class = empty_set,
+};
+
+inline fn atomAt(atom: *const Atom, c: u8, ignore_case: bool) bool {
+    return switch (atom.kind) {
+        .literal => if (ignore_case) lower(atom.byte) == lower(c) else atom.byte == c,
+        .any => c != '\n',
+        .class => setHas(&atom.set, c),
+    };
+}
+
+fn atomOf(node: *const Node) ?Atom {
+    return switch (node.*) {
+        .literal => |c| .{ .kind = .literal, .byte = c },
+        .any => .{ .kind = .any },
+        .class => |set| .{ .kind = .class, .set = set },
+        else => null,
+    };
+}
+
+fn detectRunAtom(root: *const Node) ?Atom {
+    return switch (root.*) {
+        .plus => |child| atomOf(child),
+        else => null,
+    };
+}
+
+fn fixedLen(node: *const Node) ?usize {
+    return switch (node.*) {
+        .literal, .any, .class => 1,
+        .empty, .begin, .end => 0,
+        .concat => |cc| blk: {
+            const a = fixedLen(cc.a) orelse break :blk null;
+            const b = fixedLen(cc.b) orelse break :blk null;
+            break :blk a + b;
+        },
+        .alt => |aa| blk: {
+            const a = fixedLen(aa.a) orelse break :blk null;
+            const b = fixedLen(aa.b) orelse break :blk null;
+            if (a != b) break :blk null;
+            break :blk a;
+        },
+        .star, .plus, .opt => null,
+    };
+}
+
+fn isLiteralNode(node: *const Node) bool {
+    return switch (node.*) {
+        .literal => true,
+        else => false,
+    };
+}
+
+fn flattenConcat(node: *const Node, out: *std.ArrayList(*const Node), arena: std.mem.Allocator) Error!void {
+    switch (node.*) {
+        .concat => |cc| {
+            try flattenConcat(cc.a, out, arena);
+            try flattenConcat(cc.b, out, arena);
+        },
+        else => try out.append(arena, node),
+    }
+}
+
+fn collectBranches(node: *const Node, out: *std.ArrayList(*const Node), arena: std.mem.Allocator) Error!void {
+    switch (node.*) {
+        .alt => |aa| {
+            try collectBranches(aa.a, out, arena);
+            try collectBranches(aa.b, out, arena);
+        },
+        else => try out.append(arena, node),
+    }
+}
+
+fn branchLiteral(node: *const Node, out: *std.ArrayList(u8), arena: std.mem.Allocator) Error!bool {
+    switch (node.*) {
+        .empty => return true,
+        .literal => |c| {
+            try out.append(arena, c);
+            return true;
+        },
+        .concat => |cc| {
+            if (!try branchLiteral(cc.a, out, arena)) return false;
+            return try branchLiteral(cc.b, out, arena);
+        },
+        else => return false,
+    }
+}
+
+const Needle = struct {
+    text: []const u8,
+    offset: usize,
+};
+
+fn detectNeedle(root: *const Node, arena: std.mem.Allocator) Error!?Needle {
+    var items = std.ArrayList(*const Node).empty;
+    try flattenConcat(root, &items, arena);
+
+    var offset: usize = 0;
+    var i: usize = 0;
+    var best_len: usize = 0;
+    var best_start: usize = 0;
+    var best_offset: usize = 0;
+
+    while (i < items.items.len) {
+        const node = items.items[i];
+        if (isLiteralNode(node)) {
+            const run_start = i;
+            while (i < items.items.len and isLiteralNode(items.items[i])) : (i += 1) {}
+            const run_len = i - run_start;
+            if (run_len > best_len) {
+                best_len = run_len;
+                best_start = run_start;
+                best_offset = offset;
+            }
+            offset += run_len;
+            continue;
+        }
+        const len = fixedLen(node) orelse break;
+        offset += len;
+        i += 1;
+    }
+
+    if (best_len == 0) return null;
+    const text = try arena.alloc(u8, best_len);
+    var k: usize = 0;
+    while (k < best_len) : (k += 1) {
+        text[k] = switch (items.items[best_start + k].*) {
+            .literal => |c| c,
+            else => unreachable,
+        };
+    }
+    return .{ .text = text, .offset = best_offset };
+}
+
+const AltFast = struct {
+    literals: []Literal,
+    buf: []u8,
+    table: []u8,
+};
+
+fn detectLiteralAlt(root: *const Node, arena: std.mem.Allocator, gpa: std.mem.Allocator) Error!?AltFast {
+    const is_alt = switch (root.*) {
+        .alt => true,
+        else => false,
+    };
+    if (!is_alt) return null;
+
+    var branches = std.ArrayList(*const Node).empty;
+    try collectBranches(root, &branches, arena);
+    if (branches.items.len < 2) return null;
+
+    const texts = try arena.alloc(std.ArrayList(u8), branches.items.len);
+    var total: usize = 0;
+    for (branches.items, texts) |branch, *text| {
+        text.* = .empty;
+        if (!try branchLiteral(branch, text, arena) or text.items.len < 2) return null;
+        total += text.items.len;
+    }
+
+    const buf = try gpa.alloc(u8, total);
+    errdefer gpa.free(buf);
+    const literals = try gpa.alloc(Literal, branches.items.len);
+    errdefer gpa.free(literals);
+    const table = try gpa.alloc(u8, 8192);
+    errdefer gpa.free(table);
+    @memset(table, 0);
+
+    var off: usize = 0;
+    for (texts, literals) |text, *literal| {
+        const len = text.items.len;
+        @memcpy(buf[off .. off + len], text.items);
+        literal.* = .{ .text = buf[off .. off + len] };
+        const key = (@as(usize, text.items[0]) << 8) | text.items[1];
+        table[key >> 3] |= @as(u8, 1) << @intCast(key & 7);
+        off += len;
+    }
+
+    return .{ .literals = literals, .buf = buf, .table = table };
+}
+
+const FixedKind = enum { literal, any, class, begin, end };
+
+const FixedCheck = struct {
+    kind: FixedKind,
+    byte: u8 = 0,
+    set: Class = empty_set,
+};
+
+const Fixed = struct {
+    checks: []FixedCheck,
+    len: usize,
+};
+
+fn detectFixed(root: *const Node, arena: std.mem.Allocator, gpa: std.mem.Allocator) Error!?Fixed {
+    const total = fixedLen(root) orelse return null;
+    if (total == 0) return null;
+
+    var items = std.ArrayList(*const Node).empty;
+    try flattenConcat(root, &items, arena);
+
+    var count: usize = 0;
+    for (items.items) |node| {
+        switch (node.*) {
+            .empty => {},
+            .literal, .any, .class, .begin, .end => count += 1,
+            else => return null,
+        }
+    }
+
+    const checks = try gpa.alloc(FixedCheck, count);
+    errdefer gpa.free(checks);
+    var ci: usize = 0;
+    var len: usize = 0;
+    for (items.items) |node| {
+        switch (node.*) {
+            .empty => {},
+            .literal => |c| {
+                checks[ci] = .{ .kind = .literal, .byte = c };
+                ci += 1;
+                len += 1;
+            },
+            .any => {
+                checks[ci] = .{ .kind = .any };
+                ci += 1;
+                len += 1;
+            },
+            .class => |set| {
+                checks[ci] = .{ .kind = .class, .set = set };
+                ci += 1;
+                len += 1;
+            },
+            .begin => {
+                checks[ci] = .{ .kind = .begin };
+                ci += 1;
+            },
+            .end => {
+                checks[ci] = .{ .kind = .end };
+                ci += 1;
+            },
+            else => unreachable,
+        }
+    }
+
+    return .{ .checks = checks, .len = len };
+}
+
+const Op = enum { char, any, class, split, jmp, begin, end, match };
+
+const Inst = struct {
+    op: Op,
+    c: u8 = 0,
+    set: Class = [_]u8{0} ** 32,
+    x: usize = 0,
+    y: usize = 0,
+};
+
+const Field = enum { x, y };
+
+const Hole = struct {
+    inst: usize,
+    field: Field,
+};
+
+const Frag = struct {
+    start: usize,
+    holes: []Hole,
+};
+
+const Compiler = struct {
+    prog: std.ArrayList(Inst) = .empty,
+    arena: std.mem.Allocator,
+    gpa: std.mem.Allocator,
+    ignore_case: bool,
+
+    fn emit(self: *Compiler, inst: Inst) Error!usize {
+        const idx = self.prog.items.len;
+        try self.prog.append(self.gpa, inst);
+        return idx;
+    }
+
+    fn oneHole(self: *Compiler, inst: usize, field: Field) Error![]Hole {
+        const holes = try self.arena.alloc(Hole, 1);
+        holes[0] = .{ .inst = inst, .field = field };
+        return holes;
+    }
+
+    fn joinHoles(self: *Compiler, a: []const Hole, b: []const Hole) Error![]Hole {
+        const out = try self.arena.alloc(Hole, a.len + b.len);
+        @memcpy(out[0..a.len], a);
+        @memcpy(out[a.len..], b);
+        return out;
+    }
+
+    fn patch(self: *Compiler, holes: []const Hole, target: usize) void {
+        for (holes) |h| switch (h.field) {
+            .x => self.prog.items[h.inst].x = target,
+            .y => self.prog.items[h.inst].y = target,
+        };
+    }
+
+    fn compileNode(self: *Compiler, node: *const Node) Error!Frag {
+        switch (node.*) {
+            .empty => {
+                const idx = try self.emit(.{ .op = .jmp });
+                return .{ .start = idx, .holes = try self.oneHole(idx, .x) };
+            },
+            .literal => |original| {
+                const c = if (self.ignore_case) lower(original) else original;
+                const idx = try self.emit(.{ .op = .char, .c = c });
+                return .{ .start = idx, .holes = try self.oneHole(idx, .x) };
+            },
+            .any => {
+                const idx = try self.emit(.{ .op = .any });
+                return .{ .start = idx, .holes = try self.oneHole(idx, .x) };
+            },
+            .class => |set| {
+                const idx = try self.emit(.{ .op = .class, .set = set });
+                return .{ .start = idx, .holes = try self.oneHole(idx, .x) };
+            },
+            .begin => {
+                const idx = try self.emit(.{ .op = .begin });
+                return .{ .start = idx, .holes = try self.oneHole(idx, .x) };
+            },
+            .end => {
+                const idx = try self.emit(.{ .op = .end });
+                return .{ .start = idx, .holes = try self.oneHole(idx, .x) };
+            },
+            .concat => |cc| {
+                const l = try self.compileNode(cc.a);
+                const r = try self.compileNode(cc.b);
+                self.patch(l.holes, r.start);
+                return .{ .start = l.start, .holes = r.holes };
+            },
+            .alt => |aa| {
+                const split = try self.emit(.{ .op = .split });
+                const l = try self.compileNode(aa.a);
+                const r = try self.compileNode(aa.b);
+                self.prog.items[split].x = l.start;
+                self.prog.items[split].y = r.start;
+                return .{ .start = split, .holes = try self.joinHoles(l.holes, r.holes) };
+            },
+            .star => |child| {
+                const split = try self.emit(.{ .op = .split });
+                const c = try self.compileNode(child);
+                self.prog.items[split].x = c.start;
+                self.patch(c.holes, split);
+                return .{ .start = split, .holes = try self.oneHole(split, .y) };
+            },
+            .plus => |child| {
+                const c = try self.compileNode(child);
+                const split = try self.emit(.{ .op = .split });
+                self.prog.items[split].x = c.start;
+                self.patch(c.holes, split);
+                return .{ .start = c.start, .holes = try self.oneHole(split, .y) };
+            },
+            .opt => |child| {
+                const split = try self.emit(.{ .op = .split });
+                const c = try self.compileNode(child);
+                self.prog.items[split].x = c.start;
+                return .{ .start = split, .holes = try self.joinHoles(c.holes, try self.oneHole(split, .y)) };
+            },
+        }
+    }
+
+    fn finish(self: *Compiler, root: *const Node) Error![]Inst {
+        const frag = try self.compileNode(root);
+        const m = try self.emit(.{ .op = .match });
+        self.patch(frag.holes, m);
+        return try self.prog.toOwnedSlice(self.gpa);
+    }
+};
+
+const Thread = struct {
+    pc: usize,
+    start: usize,
+};
+
+pub const Scratch = struct {
+    clist: []Thread,
+    nlist: []Thread,
+    seen: []u64,
+    stack: []usize,
+    gen: u64 = 0,
+    allocator: std.mem.Allocator,
+
+    pub fn init(gpa: std.mem.Allocator, states: usize) !Scratch {
+        const clist = try gpa.alloc(Thread, states);
+        errdefer gpa.free(clist);
+        const nlist = try gpa.alloc(Thread, states);
+        errdefer gpa.free(nlist);
+        const seen = try gpa.alloc(u64, states);
+        errdefer gpa.free(seen);
+        const stack = try gpa.alloc(usize, states);
+        errdefer gpa.free(stack);
+        @memset(seen, 0);
+        return .{
+            .clist = clist,
+            .nlist = nlist,
+            .seen = seen,
+            .stack = stack,
+            .allocator = gpa,
+        };
+    }
+
+    pub fn deinit(self: *Scratch) void {
+        self.allocator.free(self.clist);
+        self.allocator.free(self.nlist);
+        self.allocator.free(self.seen);
+        self.allocator.free(self.stack);
+    }
+};
+
+fn addThread(
+    prog: []const Inst,
+    threads: []Thread,
+    count: *usize,
+    seen: []u64,
+    gen: u64,
+    stack: []usize,
+    pc0: usize,
+    start: usize,
+    input: []const u8,
+    pos: usize,
+) void {
+    if (seen[pc0] == gen) return;
+    seen[pc0] = gen;
+    stack[0] = pc0;
+    var sp: usize = 1;
+    while (sp > 0) {
+        sp -= 1;
+        const pc = stack[sp];
+        const inst = prog[pc];
+        switch (inst.op) {
+            .jmp => {
+                if (seen[inst.x] != gen) {
+                    seen[inst.x] = gen;
+                    stack[sp] = inst.x;
+                    sp += 1;
+                }
+            },
+            .split => {
+                if (seen[inst.y] != gen) {
+                    seen[inst.y] = gen;
+                    stack[sp] = inst.y;
+                    sp += 1;
+                }
+                if (seen[inst.x] != gen) {
+                    seen[inst.x] = gen;
+                    stack[sp] = inst.x;
+                    sp += 1;
+                }
+            },
+            .begin => {
+                if (pos == 0 or input[pos - 1] == '\n') {
+                    if (seen[inst.x] != gen) {
+                        seen[inst.x] = gen;
+                        stack[sp] = inst.x;
+                        sp += 1;
+                    }
+                }
+            },
+            .end => {
+                if (pos == input.len or input[pos] == '\n') {
+                    if (seen[inst.x] != gen) {
+                        seen[inst.x] = gen;
+                        stack[sp] = inst.x;
+                        sp += 1;
+                    }
+                }
+            },
+            else => {
+                threads[count.*] = .{ .pc = pc, .start = start };
+                count.* += 1;
+            },
+        }
+    }
+}
+
+pub const Regex = struct {
+    prog: []Inst,
+    ignore_case: bool,
+    nullable: bool,
+    prefilter: bool,
+    single_first: ?u8,
+    first_bytes: [256]bool,
+    run_atom: ?Atom = null,
+    fixed: ?Fixed = null,
+    literals: []Literal = &.{},
+    literal_buf: []u8 = &.{},
+    alt_table: []u8 = &.{},
+    needle: ?[]u8 = null,
+    needle_offset: usize = 0,
+    allocator: std.mem.Allocator,
+
+    pub fn compile(gpa: std.mem.Allocator, pattern: []const u8, ignore_case: bool) Error!Regex {
+        var arena_state = std.heap.ArenaAllocator.init(gpa);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+
+        var parser = Parser{ .pattern = pattern, .ignore_case = ignore_case, .arena = arena };
+        const root = try parser.parse();
+        const info = analyze(root, ignore_case);
+
+        var compiler = Compiler{ .arena = arena, .gpa = gpa, .ignore_case = ignore_case };
+        defer compiler.prog.deinit(gpa);
+        const prog = try compiler.finish(root);
+        errdefer gpa.free(prog);
+
+        const run_atom = detectRunAtom(root);
+        var fixed: ?Fixed = null;
+        var alt_fast: ?AltFast = null;
+        var needle: ?Needle = null;
+        if (run_atom == null) {
+            fixed = try detectFixed(root, arena, gpa);
+            if (fixed == null and !ignore_case) {
+                alt_fast = try detectLiteralAlt(root, arena, gpa);
+                if (alt_fast == null) needle = try detectNeedle(root, arena);
+            }
+        }
+
+        var first_bytes = [_]bool{false} ** 256;
+        var all = true;
+        var i: usize = 0;
+        while (i < 256) : (i += 1) {
+            const hit = setHas(&info.first, @intCast(i));
+            first_bytes[i] = hit;
+            if (!hit) all = false;
+        }
+
+        var regex = Regex{
+            .prog = prog,
+            .ignore_case = ignore_case,
+            .nullable = info.nullable,
+            .prefilter = !all,
+            .single_first = setSingle(&info.first),
+            .first_bytes = first_bytes,
+            .run_atom = run_atom,
+            .fixed = fixed,
+            .allocator = gpa,
+        };
+
+        if (alt_fast) |af| {
+            regex.literals = af.literals;
+            regex.literal_buf = af.buf;
+            regex.alt_table = af.table;
+        } else if (needle) |n| {
+            const copy = try gpa.alloc(u8, n.text.len);
+            @memcpy(copy, n.text);
+            regex.needle = copy;
+            regex.needle_offset = n.offset;
+        }
+
+        return regex;
+    }
+
+    pub fn deinit(self: *Regex) void {
+        if (self.fixed) |f| self.allocator.free(f.checks);
+        if (self.literal_buf.len > 0) self.allocator.free(self.literal_buf);
+        if (self.literals.len > 0) self.allocator.free(self.literals);
+        if (self.alt_table.len > 0) self.allocator.free(self.alt_table);
+        if (self.needle) |n| self.allocator.free(n);
+        self.allocator.free(self.prog);
+    }
+
+    fn nextCandidate(self: *const Regex, input: []const u8, from: usize) ?usize {
+        if (from >= input.len) return null;
+        if (self.single_first) |byte| return std.mem.indexOfScalarPos(u8, input, from, byte);
+        var i = from;
+        while (i < input.len) : (i += 1) {
+            if (self.first_bytes[input[i]]) return i;
+        }
+        return null;
+    }
+
+    fn findRun(self: *const Regex, input: []const u8, from: usize) ?Span {
+        const atom = self.run_atom orelse return null;
+        var i = from;
+        while (i < input.len) : (i += 1) {
+            if (!atomAt(&atom, input[i], self.ignore_case)) continue;
+            const start = i;
+            i += 1;
+            while (i < input.len and atomAt(&atom, input[i], self.ignore_case)) : (i += 1) {}
+            return .{ .start = start, .end = i };
+        }
+        return null;
+    }
+
+    pub fn countRun(self: *const Regex, input: []const u8) ?usize {
+        const atom = self.run_atom orelse return null;
+        var n: usize = 0;
+        var i: usize = 0;
+        while (i < input.len) {
+            if (!atomAt(&atom, input[i], self.ignore_case)) {
+                i += 1;
+                continue;
+            }
+            n += 1;
+            i += 1;
+            while (i < input.len and atomAt(&atom, input[i], self.ignore_case)) i += 1;
+        }
+        return n;
+    }
+
+    fn matchFixed(self: *const Regex, input: []const u8, start: usize) bool {
+        const checks = (self.fixed orelse return false).checks;
+        var pos = start;
+        for (checks) |*check| {
+            switch (check.kind) {
+                .literal => {
+                    if (pos >= input.len) return false;
+                    const c = input[pos];
+                    const hit = if (self.ignore_case) lower(check.byte) == lower(c) else check.byte == c;
+                    if (!hit) return false;
+                    pos += 1;
+                },
+                .any => {
+                    if (pos >= input.len or input[pos] == '\n') return false;
+                    pos += 1;
+                },
+                .class => {
+                    if (pos >= input.len or !setHas(&check.set, input[pos])) return false;
+                    pos += 1;
+                },
+                .begin => {
+                    if (!(pos == 0 or input[pos - 1] == '\n')) return false;
+                },
+                .end => {
+                    if (!(pos == input.len or input[pos] == '\n')) return false;
+                },
+            }
+        }
+        return true;
+    }
+
+    fn findFixed(self: *const Regex, input: []const u8, from: usize) ?Span {
+        const fixed = self.fixed orelse return null;
+        var search = from;
+        while (self.nextCandidate(input, search)) |cand| {
+            if (self.matchFixed(input, cand)) return .{ .start = cand, .end = cand + fixed.len };
+            search = cand + 1;
+        }
+        return null;
+    }
+
+    fn findLiteralAlt(self: *const Regex, input: []const u8, from: usize) ?Span {
+        if (self.literals.len == 0) return null;
+        const table = self.alt_table;
+        var i = from;
+        while (i + 1 < input.len) : (i += 1) {
+            const key = (@as(usize, input[i]) << 8) | input[i + 1];
+            if ((table[key >> 3] & (@as(u8, 1) << @intCast(key & 7))) == 0) continue;
+            for (self.literals) |literal| {
+                const text = literal.text;
+                if (i + text.len <= input.len and std.mem.eql(u8, input[i .. i + text.len], text))
+                    return .{ .start = i, .end = i + text.len };
+            }
+        }
+        return null;
+    }
+
+    fn findNeedle(self: *const Regex, scratch: *Scratch, input: []const u8, from: usize) ?Span {
+        const needle = self.needle orelse return null;
+        const offset = self.needle_offset;
+        var search = from;
+        while (search <= input.len) {
+            const pos = std.mem.indexOfPos(u8, input, search, needle) orelse return null;
+            if (pos >= offset) {
+                const start = pos - offset;
+                if (start >= from) {
+                    if (self.execute(scratch, input, start, true)) |span| return span;
+                }
+            }
+            search = pos + 1;
+        }
+        return null;
+    }
+
+    fn execute(self: *const Regex, scratch: *Scratch, input: []const u8, from: usize, seed_only: bool) ?Span {
+        if (from > input.len) return null;
+        const prog = self.prog;
+        var clen: usize = 0;
+        var nlen: usize = 0;
+        var matched: ?Span = null;
+        var pos = from;
+
+        if (seed_only) {
+            scratch.gen += 1;
+            addThread(prog, scratch.clist, &clen, scratch.seen, scratch.gen, scratch.stack, 0, pos, input, pos);
+            if (clen == 0) return null;
+        }
+
+        while (true) {
+            if (!seed_only and matched == null) {
+                if (clen == 0) scratch.gen += 1;
+                addThread(prog, scratch.clist, &clen, scratch.seen, scratch.gen, scratch.stack, 0, pos, input, pos);
+            }
+
+            scratch.gen += 1;
+            nlen = 0;
+            var i: usize = 0;
+            while (i < clen) : (i += 1) {
+                const t = scratch.clist[i];
+                const inst = prog[t.pc];
+                switch (inst.op) {
+                    .char => {
+                        if (pos < input.len) {
+                            const hc = if (self.ignore_case) lower(input[pos]) else input[pos];
+                            if (hc == inst.c)
+                                addThread(prog, scratch.nlist, &nlen, scratch.seen, scratch.gen, scratch.stack, inst.x, t.start, input, pos + 1);
+                        }
+                    },
+                    .any => {
+                        if (pos < input.len and input[pos] != '\n')
+                            addThread(prog, scratch.nlist, &nlen, scratch.seen, scratch.gen, scratch.stack, inst.x, t.start, input, pos + 1);
+                    },
+                    .class => {
+                        if (pos < input.len and setHas(&inst.set, input[pos]))
+                            addThread(prog, scratch.nlist, &nlen, scratch.seen, scratch.gen, scratch.stack, inst.x, t.start, input, pos + 1);
+                    },
+                    .match => {
+                        const span = Span{ .start = t.start, .end = pos };
+                        if (matched) |m| {
+                            if (span.start <= m.start) matched = span;
+                        } else matched = span;
+                        break;
+                    },
+                    else => {},
+                }
+            }
+
+            if (pos >= input.len or nlen == 0) break;
+
+            const tmp = scratch.clist;
+            scratch.clist = scratch.nlist;
+            scratch.nlist = tmp;
+            clen = nlen;
+            pos += 1;
+        }
+
+        return matched;
+    }
+
+    pub fn find(self: *const Regex, scratch: *Scratch, input: []const u8, from: usize) ?Span {
+        if (self.run_atom != null) return self.findRun(input, from);
+        if (self.fixed != null) return self.findFixed(input, from);
+        if (self.literals.len > 0) return self.findLiteralAlt(input, from);
+        if (self.needle != null) return self.findNeedle(scratch, input, from);
+        if (!self.prefilter or self.nullable) return self.execute(scratch, input, from, false);
+        var search = from;
+        while (self.nextCandidate(input, search)) |cand| {
+            if (self.execute(scratch, input, cand, true)) |span| return span;
+            search = cand + 1;
+        }
+        return null;
+    }
+};
+
+fn findOnce(pattern: []const u8, input: []const u8) !?Span {
+    var re = try Regex.compile(std.testing.allocator, pattern, false);
+    defer re.deinit();
+    var scratch = try Scratch.init(std.testing.allocator, re.prog.len);
+    defer scratch.deinit();
+    return re.find(&scratch, input, 0);
+}
+
+test "literals, dot and classes" {
+    const a = (try findOnce("a.c", "xxabcxx")).?;
+    try std.testing.expectEqual(@as(usize, 2), a.start);
+    try std.testing.expectEqual(@as(usize, 5), a.end);
+
+    const b = (try findOnce("[a-c]+", "xxabcd")).?;
+    try std.testing.expectEqual(@as(usize, 2), b.start);
+    try std.testing.expectEqual(@as(usize, 5), b.end);
+
+    const c = (try findOnce("[^a]+", "aaabbb")).?;
+    try std.testing.expectEqual(@as(usize, 3), c.start);
+    try std.testing.expectEqual(@as(usize, 6), c.end);
+}
+
+test "quantifiers are greedy" {
+    const a = (try findOnce("a+", "baaa")).?;
+    try std.testing.expectEqual(@as(usize, 1), a.start);
+    try std.testing.expectEqual(@as(usize, 4), a.end);
+
+    const b = (try findOnce("ab?c", "ac abc")).?;
+    try std.testing.expectEqual(@as(usize, 0), b.start);
+    try std.testing.expectEqual(@as(usize, 2), b.end);
+}
+
+test "groups, alternation and escapes" {
+    const a = (try findOnce("(ab|cd)+", "xxcdabxx")).?;
+    try std.testing.expectEqual(@as(usize, 2), a.start);
+    try std.testing.expectEqual(@as(usize, 6), a.end);
+
+    const b = (try findOnce("\\d+", "id=12345;")).?;
+    try std.testing.expectEqual(@as(usize, 3), b.start);
+    try std.testing.expectEqual(@as(usize, 8), b.end);
+
+    const c = (try findOnce("\\w+", " - hello_1 ")).?;
+    try std.testing.expectEqual(@as(usize, 3), c.start);
+    try std.testing.expectEqual(@as(usize, 10), c.end);
+}
+
+test "line anchors and empty matches" {
+    const a = (try findOnce("^b", "a\nb")).?;
+    try std.testing.expectEqual(@as(usize, 2), a.start);
+    try std.testing.expectEqual(@as(usize, 3), a.end);
+
+    const b = (try findOnce("a$", "ba\ncd")).?;
+    try std.testing.expectEqual(@as(usize, 1), b.start);
+    try std.testing.expectEqual(@as(usize, 2), b.end);
+
+    const c = (try findOnce("x?", "abc")).?;
+    try std.testing.expectEqual(@as(usize, 0), c.start);
+    try std.testing.expectEqual(@as(usize, 0), c.end);
+}
+
+test "invalid patterns" {
+    try std.testing.expectError(error.InvalidRegex, Regex.compile(std.testing.allocator, "(", false));
+    try std.testing.expectError(error.InvalidRegex, Regex.compile(std.testing.allocator, "[a-", false));
+    try std.testing.expectError(error.InvalidRegex, Regex.compile(std.testing.allocator, "*a", false));
+}

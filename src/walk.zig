@@ -45,7 +45,7 @@ pub fn process(
     gpa: std.mem.Allocator,
     io: Io,
     path: []const u8,
-    pattern: []const u8,
+    compiled: *const search.Compiled,
     replacement: []const u8,
     opts: *const search.Options,
     stats: *search.Stats,
@@ -60,7 +60,7 @@ pub fn process(
     };
 
     if (stat.kind != .directory) {
-        try processFile(gpa, io, path, pattern, replacement, opts, stats, stdout);
+        try processFile(gpa, io, path, compiled, replacement, opts, stats, stdout);
         return;
     }
 
@@ -72,11 +72,11 @@ pub fn process(
     try collect(gpa, io, path, opts, &files, stats, stderr, 0);
 
     if (files.items.len < parallel_threshold) {
-        for (files.items) |f| try processFile(gpa, io, f, pattern, replacement, opts, stats, stdout);
+        for (files.items) |f| try processFile(gpa, io, f, compiled, replacement, opts, stats, stdout);
         return;
     }
 
-    try processParallel(gpa, io, files.items, pattern, replacement, opts, stats, stdout);
+    try processParallel(gpa, io, files.items, compiled, replacement, opts, stats, stdout);
 }
 
 fn collect(
@@ -125,7 +125,7 @@ const Worker = struct {
     io: Io,
     files: []const []const u8,
     next: std.atomic.Value(usize),
-    pattern: []const u8,
+    compiled: *const search.Compiled,
     replacement: []const u8,
     opts: *const search.Options,
     stats: *search.Stats,
@@ -137,7 +137,7 @@ const Worker = struct {
         while (true) {
             const idx = self.next.fetchAdd(1, .monotonic);
             if (idx >= self.files.len) break;
-            processFileBuffered(self.gpa, self.io, self.files[idx], self.pattern, self.replacement, self.opts, self.stats, &line_buf, self.out_mutex, self.stdout);
+            processFileBuffered(self.gpa, self.io, self.files[idx], self.compiled, self.replacement, self.opts, self.stats, &line_buf, self.out_mutex, self.stdout);
         }
     }
 };
@@ -146,7 +146,7 @@ fn processParallel(
     gpa: std.mem.Allocator,
     io: Io,
     files: []const []const u8,
-    pattern: []const u8,
+    compiled: *const search.Compiled,
     replacement: []const u8,
     opts: *const search.Options,
     stats: *search.Stats,
@@ -161,7 +161,7 @@ fn processParallel(
         .io = io,
         .files = files,
         .next = std.atomic.Value(usize).init(0),
-        .pattern = pattern,
+        .compiled = compiled,
         .replacement = replacement,
         .opts = opts,
         .stats = stats,
@@ -183,7 +183,7 @@ fn processFile(
     gpa: std.mem.Allocator,
     io: Io,
     path: []const u8,
-    pattern: []const u8,
+    compiled: *const search.Compiled,
     replacement: []const u8,
     opts: *const search.Options,
     stats: *search.Stats,
@@ -191,7 +191,7 @@ fn processFile(
 ) !void {
     var dummy_mutex = Io.Mutex.init;
     var line_buf: [4096]u8 = undefined;
-    processFileBuffered(gpa, io, path, pattern, replacement, opts, stats, &line_buf, &dummy_mutex, stdout);
+    processFileBuffered(gpa, io, path, compiled, replacement, opts, stats, &line_buf, &dummy_mutex, stdout);
 }
 
 fn readFileFast(gpa: std.mem.Allocator, io: Io, path: []const u8, mode: Dir.OpenFileOptions.Mode) !?struct { file: Io.File, data: []u8 } {
@@ -223,7 +223,7 @@ fn readFileFast(gpa: std.mem.Allocator, io: Io, path: []const u8, mode: Dir.Open
     return .{ .file = file, .data = shrunk };
 }
 
-fn printMatchLines(path: []const u8, data: []const u8, matcher: *const search.Matcher, out_mutex: *Io.Mutex, io: Io, stdout: *Io.Writer, quiet: bool) usize {
+fn printMatchLines(path: []const u8, data: []const u8, matcher: *search.Matcher, out_mutex: *Io.Mutex, io: Io, stdout: *Io.Writer, quiet: bool) usize {
     var count: usize = 0;
     var pos: usize = 0;
     var line_no: usize = 1;
@@ -234,10 +234,10 @@ fn printMatchLines(path: []const u8, data: []const u8, matcher: *const search.Ma
     out_mutex.lockUncancelable(io);
     defer out_mutex.unlock(io);
 
-    while (matcher.find(data, pos)) |idx| {
+    while (matcher.findSpan(data, pos)) |span| {
         count += 1;
         if (!quiet) {
-            while (scanned_to < idx) {
+            while (scanned_to < span.start) {
                 if (data[scanned_to] == '\n') {
                     line_no += 1;
                     line_start = scanned_to + 1;
@@ -251,7 +251,8 @@ fn printMatchLines(path: []const u8, data: []const u8, matcher: *const search.Ma
                 last_printed_line = line_no;
             }
         }
-        pos = idx + matcher.pattern.len;
+        pos = if (span.end > span.start) span.end else span.end + 1;
+        if (pos > data.len) break;
     }
     return count;
 }
@@ -260,7 +261,7 @@ fn processFileBuffered(
     gpa: std.mem.Allocator,
     io: Io,
     path: []const u8,
-    pattern: []const u8,
+    compiled: *const search.Compiled,
     replacement: []const u8,
     opts: *const search.Options,
     stats: *search.Stats,
@@ -296,7 +297,11 @@ fn processFileBuffered(
     stats.incFilesScanned();
     if (looksBinary(data)) return;
 
-    var matcher = search.Matcher.init(pattern, opts.ignore_case);
+    var matcher = search.Matcher.init(gpa, compiled) catch {
+        stats.incErrors();
+        return;
+    };
+    defer matcher.deinit();
 
     if (opts.pattern_only) {
         if (opts.show_lines) {
@@ -328,7 +333,7 @@ fn processFileBuffered(
         stdout.print("huntclaw: cannot process {s}: out of memory\n", .{path}) catch {};
         return;
     };
-    defer gpa.free(result.output);
+    defer result.deinit(gpa);
     if (result.matches == 0) return;
 
     stats.addMatches(result.matches);

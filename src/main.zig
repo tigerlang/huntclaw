@@ -3,7 +3,7 @@ const search = @import("search.zig");
 const walk = @import("walk.zig");
 const rcfile = @import("rcfile.zig");
 
-const version = "0.9";
+const version = "1.0";
 
 const usage =
     \\huntclaw - fast find-and-replace
@@ -16,6 +16,7 @@ const usage =
     \\Options:
     \\  -p, --pattern-only    only find matches, do not replace
     \\  -i, --ignore-case     case-insensitive match
+    \\  -r, --regex           treat the pattern as a regex (experimental)
     \\  -n, --dry-run         show what would change without writing
     \\  -e, --ext <ext>       only process files with this extension (repeatable)
     \\  -q, --quiet           suppress per-file output
@@ -136,6 +137,8 @@ pub fn main(init: std.process.Init) !u8 {
             opts.pattern_only = true;
         } else if (std.mem.eql(u8, a, "-i") or std.mem.eql(u8, a, "--ignore-case")) {
             opts.ignore_case = true;
+        } else if (std.mem.eql(u8, a, "-r") or std.mem.eql(u8, a, "--regex")) {
+            opts.regex = true;
         } else if (std.mem.eql(u8, a, "-n") or std.mem.eql(u8, a, "--dry-run")) {
             opts.dry_run = true;
         } else if (std.mem.eql(u8, a, "-q") or std.mem.eql(u8, a, "--quiet")) {
@@ -186,13 +189,19 @@ pub fn main(init: std.process.Init) !u8 {
     opts.exts = exts.items;
     opts.excludes = excludes.items;
 
+    var compiled = search.Compiled.init(gpa, pattern.?, opts.ignore_case, opts.regex) catch |err| {
+        if (err == error.InvalidRegex) return fail(stderr, "invalid regex pattern");
+        return err;
+    };
+    defer compiled.deinit();
+
     var stats = search.Stats{};
     var seen_paths = std.StringHashMap(void).init(gpa);
     defer seen_paths.deinit();
     for (paths.items) |p| {
         const gop = try seen_paths.getOrPut(p);
         if (gop.found_existing) continue;
-        try walk.process(gpa, io, p, pattern.?, replacement orelse "", &opts, &stats, stdout, stderr);
+        try walk.process(gpa, io, p, &compiled, replacement orelse "", &opts, &stats, stdout, stderr);
     }
 
     const m = stats.matches.load(.monotonic);
