@@ -1,5 +1,12 @@
 # Release Notes
 
+## v1.1
+
+- perf: rare-byte SIMD prefilter for literal and regex searches, with a scalar BMH fallback
+- perf: direct matcher for suffix runs such as `\w+\(` and `[A-Za-z_][A-Za-z0-9_]*\(`
+- perf: memory-map files for read-only searches instead of copying them
+
+
 ## v1.0
 
 - feat: experimental regex support behind `-r`/`--regex`, covering `.`, character classes, `*`/`+`/`?`, groups and alternation, `^`/`$` line anchors, and `\d`/`\w`/`\s` escapes

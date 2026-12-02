@@ -141,33 +141,34 @@ patterns:
 Matching is ASCII. Patterns compile to a Thompson NFA and run on a Pike VM,
 so there is no backtracking and no pathological blow-up. Common shapes take
 dedicated fast paths: single-class repetition (`\w+`, `[A-Z]+`), fixed-length
-patterns (`T.RGET`, `^TARGET`), and literal alternations. Everything else is
-narrowed with a first-byte set before the VM runs.
+patterns (`T.RGET`, `^TARGET`), suffix runs (`\w+\(`), and literal
+alternations. Everything else is narrowed with a first-byte set before the VM
+runs.
 
 Regex search, same datasets and methodology as the table above, best of 25:
 
 | Scenario | huntclaw -r | ripgrep |
 |---|---|---|
-| large, `\w+` | 117.12 | 864.48 |
-| large, `[A-Z]+` | 111.47 | 141.49 |
-| large, `T.RGET` | 50.28 | 70.49 |
-| large, `zebra\|orange\|TARGET` | 188.64 | 114.22 |
-| sparse, `^TARGET` | 18.89 | 13.78 |
+| large, `\w+` | 83.76 | 853.65 |
+| large, `[A-Z]+` | 85.39 | 141.56 |
+| large, `T.RGET` | 24.07 | 70.28 |
+| large, `zebra\|orange\|TARGET` | 159.73 | 113.65 |
+| sparse, `^TARGET` | 5.26 | 13.26 |
 
-huntclaw is faster on word-token, uppercase-run, and wildcard searches;
-ripgrep is faster on literal alternation and the sparse anchored case. The
-literal path remains the fastest option.
+huntclaw is faster on word-token, uppercase-run, wildcard, and sparse anchored
+searches; ripgrep is faster on literal alternation. The literal path remains
+the fastest option.
 
 ## How it's fast
 
-- Boyer-Moore-Horspool skip table for the base scan, so mismatches skip
-  multiple bytes instead of one.
-- A two-byte SIMD prefilter (first + last byte of the pattern, compared
-  across a full vector width at once) narrows candidates before the scalar
-  verification step runs — this is the same class of trick memchr-based
-  tools use, sized to the pattern instead of a single byte. Every candidate
-  found inside one vector is checked before moving to the next, so a run of
-  false positives doesn't force a rescan.
+- Boyer-Moore-Horspool skip table for the scalar fallback, so mismatches
+  skip multiple bytes instead of one.
+- A rare-byte SIMD prefilter: the least frequent byte in the pattern is
+  compared across a full vector width, then candidates are verified. This
+  works for both literal searches and mandatory regex literals. Every
+  candidate found inside one vector is checked before moving to the next,
+  so a run of false positives doesn't force a rescan.
+- Read-only searches map files instead of copying them into a heap buffer.
 - Single-pass replace: output is built directly with a growable buffer
   instead of scanning once to count matches and again to build the result.
 - Files are read with one stat and one sized allocation instead of a
