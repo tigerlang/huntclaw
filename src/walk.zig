@@ -1,4 +1,5 @@
 const std = @import("std");
+const builtin = @import("builtin");
 const search = @import("search.zig");
 const rcfile = @import("rcfile.zig");
 const Io = std.Io;
@@ -194,7 +195,14 @@ fn processFile(
     processFileBuffered(gpa, io, path, compiled, replacement, opts, stats, &line_buf, &dummy_mutex, stdout);
 }
 
-fn readFileFast(gpa: std.mem.Allocator, io: Io, path: []const u8, mode: Dir.OpenFileOptions.Mode) !?struct { file: Io.File, data: []u8 } {
+const Opened = struct {
+    file: Io.File,
+    data: []const u8,
+    mapped: ?[]align(std.heap.page_size_min) u8 = null,
+    owned: ?[]u8 = null,
+};
+
+fn readFileFast(gpa: std.mem.Allocator, io: Io, path: []const u8, mode: Dir.OpenFileOptions.Mode, try_map: bool) !?Opened {
     var file = Dir.cwd().openFile(io, path, .{ .allow_directory = true, .mode = mode }) catch |err| {
         if (err == error.IsDir) return null;
         return err;
@@ -214,13 +222,20 @@ fn readFileFast(gpa: std.mem.Allocator, io: Io, path: []const u8, mode: Dir.Open
         return error.FileTooLarge;
     }
 
+    if (try_map and builtin.os.tag != .windows) {
+        const map_len = std.mem.alignForward(usize, size, std.heap.page_size_min);
+        if (std.posix.mmap(null, map_len, .{ .READ = true }, .{ .TYPE = .PRIVATE }, file.handle, 0)) |mapped| {
+            return .{ .file = file, .data = mapped[0..@intCast(size)], .mapped = mapped };
+        } else |_| {}
+    }
+
     const buf = try gpa.alloc(u8, size);
     errdefer gpa.free(buf);
 
     const got = try file.readPositionalAll(io, buf, 0);
-    if (got == buf.len) return .{ .file = file, .data = buf };
+    if (got == buf.len) return .{ .file = file, .data = buf, .owned = buf };
     const shrunk = try gpa.realloc(buf, got);
-    return .{ .file = file, .data = shrunk };
+    return .{ .file = file, .data = shrunk, .owned = shrunk };
 }
 
 fn printMatchLines(path: []const u8, data: []const u8, matcher: *search.Matcher, out_mutex: *Io.Mutex, io: Io, stdout: *Io.Writer, quiet: bool) usize {
@@ -272,7 +287,7 @@ fn processFileBuffered(
     const will_write = !opts.pattern_only and !opts.dry_run;
     const mode: Dir.OpenFileOptions.Mode = if (will_write) .read_write else .read_only;
 
-    const opened = (readFileFast(gpa, io, path, mode) catch |err| {
+    const opened = (readFileFast(gpa, io, path, mode, !will_write) catch |err| {
         stats.incErrors();
         out_mutex.lockUncancelable(io);
         defer out_mutex.unlock(io);
@@ -291,7 +306,8 @@ fn processFileBuffered(
     var file = opened.file;
     const data = opened.data;
     defer file.close(io);
-    defer gpa.free(data);
+    defer if (opened.mapped) |mapped| std.posix.munmap(mapped);
+    defer if (opened.owned) |owned| gpa.free(owned);
     if (data.len == 0) return;
 
     stats.incFilesScanned();

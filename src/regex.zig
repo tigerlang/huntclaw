@@ -61,6 +61,112 @@ inline fn setNegate(set: *Class) void {
     for (set) |*b| b.* = ~b.*;
 }
 
+const byte_cost: [256]u16 = blk: {
+    var t = [_]u16{50} ** 256;
+    t[' '] = 150;
+    t['\n'] = 100;
+    t['\t'] = 40;
+    t['\r'] = 20;
+    for ('0'..'9' + 1) |c| t[c] = 30;
+    t['_'] = 40;
+    t['.'] = 35;
+    t[','] = 30;
+    t[';'] = 15;
+    t[':'] = 15;
+    t['('] = 20;
+    t[')'] = 20;
+    t['{'] = 15;
+    t['}'] = 15;
+    t['['] = 10;
+    t[']'] = 10;
+    t['<'] = 20;
+    t['>'] = 20;
+    t['='] = 30;
+    t['+'] = 20;
+    t['-'] = 30;
+    t['/'] = 30;
+    t['\\'] = 10;
+    t['"'] = 20;
+    t['\''] = 20;
+    t['#'] = 10;
+    t['*'] = 20;
+    t['&'] = 10;
+    t['|'] = 5;
+    t['%'] = 5;
+    t['@'] = 5;
+    t['!'] = 5;
+    t['?'] = 5;
+    t['~'] = 2;
+    t['^'] = 2;
+    t['$'] = 2;
+    const letters = "etaoinshrdlucmfwypvbgkjqxz";
+    const costs = [_]u16{ 127, 91, 82, 75, 70, 67, 63, 61, 60, 43, 40, 28, 28, 24, 24, 22, 20, 20, 19, 15, 10, 8, 2, 2, 1, 1 };
+    for (letters, costs) |c, cost| {
+        t[c] = cost;
+        t[c - 32] = @max(1, cost / 2);
+    }
+    break :blk t;
+};
+
+pub const Rare = struct {
+    byte: u8,
+    offset: usize,
+    cost: u16,
+};
+
+pub fn chooseRare(pattern: []const u8) ?Rare {
+    if (pattern.len == 0) return null;
+    var best: usize = 0;
+    var best_cost = byte_cost[pattern[0]];
+    for (pattern[1..], 1..) |c, i| {
+        const cost = byte_cost[c];
+        if (cost < best_cost) {
+            best = i;
+            best_cost = cost;
+        }
+    }
+    return .{ .byte = pattern[best], .offset = best, .cost = best_cost };
+}
+
+const rare_lane_count = std.simd.suggestVectorLength(u8) orelse 16;
+const RareLane = @Vector(rare_lane_count, u8);
+const RareMask = std.meta.Int(.unsigned, rare_lane_count);
+
+inline fn eqlAt(haystack: []const u8, start: usize, needle: []const u8) bool {
+    if (start + needle.len > haystack.len) return false;
+    for (needle, 0..) |c, i| {
+        if (haystack[start + i] != c) return false;
+    }
+    return true;
+}
+
+pub fn findRare(haystack: []const u8, from: usize, needle: []const u8, rare: u8, offset: usize) ?usize {
+    if (needle.len == 0 or offset >= needle.len or from > haystack.len) return null;
+    const rare_v: RareLane = @splat(rare);
+    var i = from;
+    while (i + rare_lane_count <= haystack.len) : (i += rare_lane_count) {
+        const block: RareLane = haystack[i..][0..rare_lane_count].*;
+        var mask: RareMask = @bitCast(block == rare_v);
+        while (mask != 0) {
+            const bit = @ctz(mask);
+            const pos = i + bit;
+            if (pos >= offset) {
+                const start = pos - offset;
+                if (start >= from and eqlAt(haystack, start, needle))
+                    return start;
+            }
+            mask &= mask - 1;
+        }
+    }
+    while (i < haystack.len) : (i += 1) {
+        if (haystack[i] != rare or i < offset) continue;
+        const start = i - offset;
+        if (start < from) continue;
+        if (eqlAt(haystack, start, needle)) return start;
+    }
+    return null;
+}
+
 const digit_set: Class = blk: {
     var set = empty_set;
     setAddRange(&set, '0', '9');
@@ -601,6 +707,70 @@ fn detectFixed(root: *const Node, arena: std.mem.Allocator, gpa: std.mem.Allocat
     return .{ .checks = checks, .len = len };
 }
 
+const SuffixRun = struct {
+    prefix: ?Atom,
+    run: Atom,
+    min_run: usize,
+    suffix: []u8,
+    rare_byte: u8,
+    rare_offset: usize,
+};
+
+fn detectSuffixRun(root: *const Node, arena: std.mem.Allocator, gpa: std.mem.Allocator) Error!?SuffixRun {
+    var items = std.ArrayList(*const Node).empty;
+    try flattenConcat(root, &items, arena);
+    const n = items.items.len;
+    if (n == 0) return null;
+
+    var end = n;
+    while (end > 0 and isLiteralNode(items.items[end - 1])) end -= 1;
+    if (end == n or end == 0) return null;
+
+    const run_node = items.items[end - 1];
+    const run = switch (run_node.*) {
+        .plus => |child| atomOf(child) orelse return null,
+        .star => |child| atomOf(child) orelse return null,
+        else => return null,
+    };
+    const min_run: usize = switch (run_node.*) {
+        .plus => 1,
+        .star => 0,
+        else => unreachable,
+    };
+
+    var before = end - 1;
+    var prefix: ?Atom = null;
+    if (before > 0) {
+        prefix = atomOf(items.items[before - 1]) orelse return null;
+        before -= 1;
+    }
+    if (before != 0) return null;
+
+    const suffix_len = n - end;
+    const suffix = try gpa.alloc(u8, suffix_len);
+    errdefer gpa.free(suffix);
+    var k: usize = 0;
+    while (k < suffix_len) : (k += 1) {
+        suffix[k] = switch (items.items[end + k].*) {
+            .literal => |c| c,
+            else => unreachable,
+        };
+    }
+    const rare = chooseRare(suffix) orelse {
+        gpa.free(suffix);
+        return null;
+    };
+
+    return .{
+        .prefix = prefix,
+        .run = run,
+        .min_run = min_run,
+        .suffix = suffix,
+        .rare_byte = rare.byte,
+        .rare_offset = rare.offset,
+    };
+}
+
 const Op = enum { char, any, class, split, jmp, begin, end, match };
 
 const Inst = struct {
@@ -847,6 +1017,9 @@ pub const Regex = struct {
     alt_table: []u8 = &.{},
     needle: ?[]u8 = null,
     needle_offset: usize = 0,
+    needle_rare: u8 = 0,
+    needle_rare_offset: usize = 0,
+    suffix_run: ?SuffixRun = null,
     allocator: std.mem.Allocator,
 
     pub fn compile(gpa: std.mem.Allocator, pattern: []const u8, ignore_case: bool) Error!Regex {
@@ -867,11 +1040,15 @@ pub const Regex = struct {
         var fixed: ?Fixed = null;
         var alt_fast: ?AltFast = null;
         var needle: ?Needle = null;
+        var suffix_run: ?SuffixRun = null;
         if (run_atom == null) {
             fixed = try detectFixed(root, arena, gpa);
             if (fixed == null and !ignore_case) {
                 alt_fast = try detectLiteralAlt(root, arena, gpa);
-                if (alt_fast == null) needle = try detectNeedle(root, arena);
+                if (alt_fast == null) {
+                    suffix_run = try detectSuffixRun(root, arena, gpa);
+                    if (suffix_run == null) needle = try detectNeedle(root, arena);
+                }
             }
         }
 
@@ -893,6 +1070,7 @@ pub const Regex = struct {
             .first_bytes = first_bytes,
             .run_atom = run_atom,
             .fixed = fixed,
+            .suffix_run = suffix_run,
             .allocator = gpa,
         };
 
@@ -905,6 +1083,10 @@ pub const Regex = struct {
             @memcpy(copy, n.text);
             regex.needle = copy;
             regex.needle_offset = n.offset;
+            if (chooseRare(copy)) |rare| {
+                regex.needle_rare = rare.byte;
+                regex.needle_rare_offset = rare.offset;
+            }
         }
 
         return regex;
@@ -915,6 +1097,7 @@ pub const Regex = struct {
         if (self.literal_buf.len > 0) self.allocator.free(self.literal_buf);
         if (self.literals.len > 0) self.allocator.free(self.literals);
         if (self.alt_table.len > 0) self.allocator.free(self.alt_table);
+        if (self.suffix_run) |sr| self.allocator.free(sr.suffix);
         if (self.needle) |n| self.allocator.free(n);
         self.allocator.free(self.prog);
     }
@@ -1017,19 +1200,49 @@ pub const Regex = struct {
 
     fn findNeedle(self: *const Regex, scratch: *Scratch, input: []const u8, from: usize) ?Span {
         const needle = self.needle orelse return null;
-        const offset = self.needle_offset;
         var search = from;
-        while (search <= input.len) {
-            const pos = std.mem.indexOfPos(u8, input, search, needle) orelse return null;
-            if (pos >= offset) {
-                const start = pos - offset;
-                if (start >= from) {
-                    if (self.execute(scratch, input, start, true)) |span| return span;
-                }
-            }
-            search = pos + 1;
+        while (true) {
+            const start = findRare(input, search, needle, self.needle_rare, self.needle_rare_offset) orelse return null;
+            if (self.execute(scratch, input, start, true)) |span| return span;
+            search = start + 1;
         }
-        return null;
+    }
+
+    fn findSuffixRun(self: *const Regex, input: []const u8, from: usize) ?Span {
+        const sr = self.suffix_run orelse return null;
+        var search = from;
+        while (true) {
+            const suffix_pos = findRare(input, search, sr.suffix, sr.rare_byte, sr.rare_offset) orelse return null;
+
+            var run_begin = suffix_pos;
+            while (run_begin > 0 and atomAt(&sr.run, input[run_begin - 1], self.ignore_case)) run_begin -= 1;
+
+            var start: ?usize = null;
+            if (sr.prefix) |prefix| {
+                if (run_begin > 0) {
+                    const p = run_begin - 1;
+                    if (p >= from and atomAt(&prefix, input[p], self.ignore_case) and suffix_pos - (p + 1) >= sr.min_run)
+                        start = p;
+                }
+                if (start == null) {
+                    var p = @max(run_begin, from);
+                    while (p + 1 + sr.min_run <= suffix_pos) : (p += 1) {
+                        if (atomAt(&prefix, input[p], self.ignore_case)) {
+                            start = p;
+                            break;
+                        }
+                    }
+                }
+            } else {
+                const p = @max(run_begin, from);
+                if (p + sr.min_run <= suffix_pos) start = p;
+            }
+
+            if (start) |s| {
+                if (s >= from) return .{ .start = s, .end = suffix_pos + sr.suffix.len };
+            }
+            search = suffix_pos + 1;
+        }
     }
 
     fn execute(self: *const Regex, scratch: *Scratch, input: []const u8, from: usize, seed_only: bool) ?Span {
@@ -1100,6 +1313,7 @@ pub const Regex = struct {
     pub fn find(self: *const Regex, scratch: *Scratch, input: []const u8, from: usize) ?Span {
         if (self.run_atom != null) return self.findRun(input, from);
         if (self.fixed != null) return self.findFixed(input, from);
+        if (self.suffix_run != null) return self.findSuffixRun(input, from);
         if (self.literals.len > 0) return self.findLiteralAlt(input, from);
         if (self.needle != null) return self.findNeedle(scratch, input, from);
         if (!self.prefilter or self.nullable) return self.execute(scratch, input, from, false);
@@ -1170,6 +1384,24 @@ test "line anchors and empty matches" {
     const c = (try findOnce("x?", "abc")).?;
     try std.testing.expectEqual(@as(usize, 0), c.start);
     try std.testing.expectEqual(@as(usize, 0), c.end);
+}
+
+test "suffix runs" {
+    const a = (try findOnce("[A-Za-z_][A-Za-z0-9_]*\\(", "123abc(foo)")).?;
+    try std.testing.expectEqual(@as(usize, 3), a.start);
+    try std.testing.expectEqual(@as(usize, 7), a.end);
+
+    const b = (try findOnce("\\w+\\(", "123abc(foo)")).?;
+    try std.testing.expectEqual(@as(usize, 0), b.start);
+    try std.testing.expectEqual(@as(usize, 7), b.end);
+
+    const c = (try findOnce("a+bc", "xxaaabc")).?;
+    try std.testing.expectEqual(@as(usize, 2), c.start);
+    try std.testing.expectEqual(@as(usize, 7), c.end);
+
+    const d = (try findOnce("ab*c", "xxabbbc")).?;
+    try std.testing.expectEqual(@as(usize, 2), d.start);
+    try std.testing.expectEqual(@as(usize, 7), d.end);
 }
 
 test "invalid patterns" {
