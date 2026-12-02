@@ -195,6 +195,8 @@ fn processFile(
     processFileBuffered(gpa, io, path, compiled, replacement, opts, stats, &line_buf, &dummy_mutex, stdout);
 }
 
+const mmap_min_size = 64 * 1024;
+
 const Opened = struct {
     file: Io.File,
     data: []const u8,
@@ -222,7 +224,7 @@ fn readFileFast(gpa: std.mem.Allocator, io: Io, path: []const u8, mode: Dir.Open
         return error.FileTooLarge;
     }
 
-    if (try_map and builtin.os.tag != .windows) {
+    if (try_map and builtin.os.tag != .windows and size >= mmap_min_size) {
         const map_len = std.mem.alignForward(usize, size, std.heap.page_size_min);
         if (std.posix.mmap(null, map_len, .{ .READ = true }, .{ .TYPE = .PRIVATE }, file.handle, 0)) |mapped| {
             return .{ .file = file, .data = mapped[0..@intCast(size)], .mapped = mapped };
