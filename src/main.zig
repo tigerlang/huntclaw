@@ -3,7 +3,7 @@ const search = @import("search.zig");
 const walk = @import("walk.zig");
 const rcfile = @import("rcfile.zig");
 
-const version = "1.0";
+const version = "1.1";
 
 const usage =
     \\huntclaw - fast find-and-replace

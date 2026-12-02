@@ -45,10 +45,6 @@ fn eqCase(a: u8, b: u8, ci: bool) bool {
     return if (ci) lower(a) == lower(b) else a == b;
 }
 
-const lane_count = std.simd.suggestVectorLength(u8) orelse 16;
-const Lane = @Vector(lane_count, u8);
-const Mask = std.meta.Int(.unsigned, lane_count);
-
 pub const Span = regex.Span;
 
 pub const Compiled = struct {
@@ -56,8 +52,10 @@ pub const Compiled = struct {
     ignore_case: bool,
     regex: ?regex.Regex = null,
     skip: [256]usize = undefined,
-    first_lower: u8 = 0,
     last_lower: u8 = 0,
+    rare_byte: u8 = 0,
+    rare_offset: usize = 0,
+    use_rare: bool = false,
 
     pub fn init(gpa: std.mem.Allocator, pattern: []const u8, ignore_case: bool, use_regex: bool) !Compiled {
         var compiled = Compiled{ .pattern = pattern, .ignore_case = ignore_case };
@@ -75,8 +73,16 @@ pub const Compiled = struct {
                 compiled.skip[c] = n - 1 - i;
             }
         }
-        compiled.first_lower = if (n > 0) (if (ignore_case) lower(pattern[0]) else pattern[0]) else 0;
         compiled.last_lower = if (n > 0) (if (ignore_case) lower(pattern[n - 1]) else pattern[n - 1]) else 0;
+        if (!ignore_case and n >= 2) {
+            if (regex.chooseRare(pattern)) |rare| {
+                if (rare.cost <= 100) {
+                    compiled.rare_byte = rare.byte;
+                    compiled.rare_offset = rare.offset;
+                    compiled.use_rare = true;
+                }
+            }
+        }
         return compiled;
     }
 
@@ -84,29 +90,6 @@ pub const Compiled = struct {
         if (self.regex) |*r| r.deinit();
     }
 };
-
-// two-byte SIMD prefilter (first+last of pattern) narrows candidates before
-// the scalar BMH verification runs, cutting false positives on sparse data.
-// Walks every set bit within a vector before advancing to the next block,
-// so a run of false positives inside one lane doesn't restart the scan.
-fn scanLanes(haystack: []const u8, pos: usize, first: u8, last: u8, offset: usize, m: *const Matcher) ?usize {
-    const first_v: Lane = @splat(first);
-    const last_v: Lane = @splat(last);
-    var i = pos;
-    while (i + offset + lane_count <= haystack.len) : (i += lane_count) {
-        const a: Lane = haystack[i..][0..lane_count].*;
-        const b: Lane = haystack[i + offset ..][0..lane_count].*;
-        const hit = (a == first_v) & (b == last_v);
-        var mask: Mask = @bitCast(hit);
-        while (mask != 0) {
-            const bit = @ctz(mask);
-            const cand = i + bit;
-            if (m.verify(haystack, cand)) return cand;
-            mask &= mask - 1;
-        }
-    }
-    return null;
-}
 
 pub const Matcher = struct {
     compiled: *const Compiled,
@@ -126,29 +109,14 @@ pub const Matcher = struct {
         if (self.has_scratch) self.scratch.deinit();
     }
 
-    fn verify(self: *const Matcher, haystack: []const u8, pos: usize) bool {
-        const pattern = self.compiled.pattern;
-        var j: usize = 1;
-        while (j + 1 < pattern.len) : (j += 1) {
-            if (!eqCase(haystack[pos + j], pattern[j], self.compiled.ignore_case)) return false;
-        }
-        return true;
-    }
-
-    // case-sensitive single-byte pattern and case-insensitive paths fall back
-    // to scalar BMH; the case-sensitive multi-byte path gets the SIMD prefilter.
+    // case-sensitive multi-byte patterns use a rare-byte SIMD prefilter;
+    // single-byte and case-insensitive paths fall back to scalar BMH.
     fn findLiteral(self: *const Matcher, haystack: []const u8, from: usize) ?usize {
         const compiled = self.compiled;
         const n = compiled.pattern.len;
         if (n == 0 or n > haystack.len or from > haystack.len) return null;
-        if (compiled.ignore_case or n < 2) return self.findScalar(haystack, from);
-
-        const offset = n - 1;
-        const simd_limit = if (haystack.len >= offset + lane_count) haystack.len - offset - lane_count + 1 else from;
-        if (from < simd_limit) {
-            if (scanLanes(haystack, from, compiled.first_lower, compiled.last_lower, offset, self)) |cand| return cand;
-        }
-        return self.findScalar(haystack, @max(simd_limit, from));
+        if (compiled.ignore_case or n < 2 or !compiled.use_rare) return self.findScalar(haystack, from);
+        return regex.findRare(haystack, from, compiled.pattern, compiled.rare_byte, compiled.rare_offset);
     }
 
     fn findScalar(self: *const Matcher, haystack: []const u8, from: usize) ?usize {
