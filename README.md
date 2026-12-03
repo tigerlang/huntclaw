@@ -1,3 +1,5 @@
+![huntclaw demo](third_party/demo.gif)
+
 # huntclaw
 
 A find-and-replace utility with one goal: be the fastest thing you can run for
