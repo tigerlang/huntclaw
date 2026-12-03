@@ -30,6 +30,8 @@ just run `zig build --release=fast`.
 
 ## Benchmark
 
+![huntclaw benchmark](third_party/benchmark.gif)
+
 Measured on this machine (Linux x86_64) with ripgrep 15.2.0, GNU grep 3.12,
 GNU sed 4.10, and sd 0.7.6 — warmed up (5 runs discarded), best-of-25 timing
 for search and best-of-10/15 for replace (replace runs are fewer because
