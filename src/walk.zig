@@ -70,7 +70,7 @@ pub fn process(
         for (files.items) |f| gpa.free(f);
         files.deinit(gpa);
     }
-    try collect(gpa, io, path, opts, &files, stats, stderr, 0);
+    try collect(gpa, io, path, opts, &files, stats, stderr, 0, "");
 
     if (files.items.len < parallel_threshold) {
         for (files.items) |f| try processFile(gpa, io, f, compiled, replacement, opts, stats, stdout);
@@ -89,6 +89,7 @@ fn collect(
     stats: *search.Stats,
     stderr: *Io.Writer,
     depth: usize,
+    rel: []const u8,
 ) !void {
     var dir = Dir.cwd().openDir(io, dir_path, .{ .iterate = true }) catch |err| {
         stats.incErrors();
@@ -101,21 +102,21 @@ fn collect(
     while (try it.next(io)) |entry| {
         if (entry.kind == .directory) {
             if (shouldSkipDir(entry.name, opts)) continue;
-            if (rcfile.anyMatch(opts.excludes, entry.name)) continue;
             if (opts.max_depth) |max_d| {
                 if (depth >= max_d) continue;
             }
+            const child_rel = if (rel.len == 0) entry.name else try std.fs.path.join(gpa, &.{ rel, entry.name });
+            defer if (rel.len != 0) gpa.free(child_rel);
+            if (rcfile.anyMatch(opts.excludes, child_rel)) continue;
             const sub = try std.fs.path.join(gpa, &.{ dir_path, entry.name });
             defer gpa.free(sub);
-            try collect(gpa, io, sub, opts, files, stats, stderr, depth + 1);
+            try collect(gpa, io, sub, opts, files, stats, stderr, depth + 1, child_rel);
         } else if (entry.kind == .file) {
             if (!extMatches(entry.name, opts.exts)) continue;
-            if (rcfile.anyMatch(opts.excludes, entry.name)) continue;
+            const child_rel = if (rel.len == 0) entry.name else try std.fs.path.join(gpa, &.{ rel, entry.name });
+            defer if (rel.len != 0) gpa.free(child_rel);
+            if (rcfile.anyMatch(opts.excludes, child_rel)) continue;
             const full = try std.fs.path.join(gpa, &.{ dir_path, entry.name });
-            if (rcfile.anyMatch(opts.excludes, full)) {
-                gpa.free(full);
-                continue;
-            }
             try files.append(gpa, full);
         }
     }
