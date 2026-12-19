@@ -6,7 +6,7 @@ A find-and-replace utility with one goal: be the fastest thing you can run for
 this job. Not the most features, not the prettiest output — speed. Everything
 else is secondary.
 
-Written in Zig, no runtime, no dependencies, ~260KB binary.
+Written in Zig, no runtime, no dependencies, ~300KB binary.
 
 ## Build
 

@@ -258,11 +258,13 @@ fn readFileFast(gpa: std.mem.Allocator, io: Io, path: []const u8, mode: Dir.Open
         return error.FileTooLarge;
     }
 
-    if (try_map and builtin.os.tag != .windows and size >= mmap_min_size) {
-        const map_len = std.mem.alignForward(usize, size, std.heap.page_size_min);
-        if (std.posix.mmap(null, map_len, .{ .READ = true }, .{ .TYPE = .PRIVATE }, file.handle, 0)) |mapped| {
-            return .{ .file = file, .data = mapped[0..@intCast(size)], .mapped = mapped };
-        } else |_| {}
+    if (comptime builtin.os.tag != .windows) {
+        if (try_map and size >= mmap_min_size) {
+            const map_len = std.mem.alignForward(usize, size, std.heap.page_size_min);
+            if (std.posix.mmap(null, map_len, .{ .READ = true }, .{ .TYPE = .PRIVATE }, file.handle, 0)) |mapped| {
+                return .{ .file = file, .data = mapped[0..@intCast(size)], .mapped = mapped };
+            } else |_| {}
+        }
     }
 
     const buf = try gpa.alloc(u8, size);
@@ -343,7 +345,9 @@ fn processFileBuffered(
     var file = opened.file;
     const data = opened.data;
     defer file.close(io);
-    defer if (opened.mapped) |mapped| std.posix.munmap(mapped);
+    defer if (comptime builtin.os.tag != .windows) {
+        if (opened.mapped) |mapped| std.posix.munmap(mapped);
+    };
     defer if (opened.owned) |owned| gpa.free(owned);
     if (data.len == 0) return;
 
