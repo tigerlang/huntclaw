@@ -224,6 +224,7 @@ const Node = union(enum) {
     opt: *Node,
     begin,
     end,
+    word_boundary: bool,
 };
 
 const Elem = union(enum) {
@@ -238,7 +239,7 @@ const Info = struct {
 
 fn analyze(node: *const Node, ignore_case: bool) Info {
     switch (node.*) {
-        .empty, .begin, .end => return .{ .first = emptyClass(), .nullable = true },
+        .empty, .begin, .end, .word_boundary => return .{ .first = emptyClass(), .nullable = true },
         .literal => |c| {
             var set = emptyClass();
             if (ignore_case) setAddCase(&set, c) else setAdd(&set, c);
@@ -383,6 +384,8 @@ const Parser = struct {
             'W' => self.make(.{ .class = word_neg }),
             's' => self.make(.{ .class = space_set }),
             'S' => self.make(.{ .class = space_neg }),
+            'b' => self.make(.{ .word_boundary = true }),
+            'B' => self.make(.{ .word_boundary = false }),
             'n' => self.make(.{ .literal = '\n' }),
             't' => self.make(.{ .literal = '\t' }),
             'r' => self.make(.{ .literal = '\r' }),
@@ -491,7 +494,7 @@ fn detectRunAtom(root: *const Node) ?Atom {
 fn fixedLen(node: *const Node) ?usize {
     return switch (node.*) {
         .literal, .any, .class => 1,
-        .empty, .begin, .end => 0,
+        .empty, .begin, .end, .word_boundary => 0,
         .concat => |cc| blk: {
             const a = fixedLen(cc.a) orelse break :blk null;
             const b = fixedLen(cc.b) orelse break :blk null;
@@ -641,7 +644,7 @@ fn detectLiteralAlt(root: *const Node, arena: std.mem.Allocator, gpa: std.mem.Al
     return .{ .literals = literals, .buf = buf, .table = table };
 }
 
-const FixedKind = enum { literal, any, class, begin, end };
+const FixedKind = enum { literal, any, class, begin, end, boundary };
 
 const FixedCheck = struct {
     kind: FixedKind,
@@ -665,7 +668,7 @@ fn detectFixed(root: *const Node, arena: std.mem.Allocator, gpa: std.mem.Allocat
     for (items.items) |node| {
         switch (node.*) {
             .empty => {},
-            .literal, .any, .class, .begin, .end => count += 1,
+            .literal, .any, .class, .begin, .end, .word_boundary => count += 1,
             else => return null,
         }
     }
@@ -698,6 +701,10 @@ fn detectFixed(root: *const Node, arena: std.mem.Allocator, gpa: std.mem.Allocat
             },
             .end => {
                 checks[ci] = .{ .kind = .end };
+                ci += 1;
+            },
+            .word_boundary => |wb| {
+                checks[ci] = .{ .kind = .boundary, .byte = if (wb) 1 else 0 };
                 ci += 1;
             },
             else => unreachable,
@@ -771,7 +778,7 @@ fn detectSuffixRun(root: *const Node, arena: std.mem.Allocator, gpa: std.mem.All
     };
 }
 
-const Op = enum { char, any, class, split, jmp, begin, end, match };
+const Op = enum { char, any, class, split, jmp, begin, end, word_boundary, match };
 
 const Inst = struct {
     op: Op,
@@ -850,6 +857,10 @@ const Compiler = struct {
             },
             .end => {
                 const idx = try self.emit(.{ .op = .end });
+                return .{ .start = idx, .holes = try self.oneHole(idx, .x) };
+            },
+            .word_boundary => |wb| {
+                const idx = try self.emit(.{ .op = .word_boundary, .c = if (wb) 1 else 0 });
                 return .{ .start = idx, .holes = try self.oneHole(idx, .x) };
             },
             .concat => |cc| {
@@ -988,6 +999,17 @@ fn addThread(
             },
             .end => {
                 if (pos == input.len or input[pos] == '\n') {
+                    if (seen[inst.x] != gen) {
+                        seen[inst.x] = gen;
+                        stack[sp] = inst.x;
+                        sp += 1;
+                    }
+                }
+            },
+            .word_boundary => {
+                const prev_word = pos > 0 and setHas(&word_set, input[pos - 1]);
+                const next_word = pos < input.len and setHas(&word_set, input[pos]);
+                if ((prev_word != next_word) == (inst.c != 0)) {
                     if (seen[inst.x] != gen) {
                         seen[inst.x] = gen;
                         stack[sp] = inst.x;
@@ -1166,6 +1188,11 @@ pub const Regex = struct {
                 },
                 .end => {
                     if (!(pos == input.len or input[pos] == '\n')) return false;
+                },
+                .boundary => {
+                    const prev_word = pos > 0 and setHas(&word_set, input[pos - 1]);
+                    const next_word = pos < input.len and setHas(&word_set, input[pos]);
+                    if ((prev_word != next_word) != (check.byte != 0)) return false;
                 },
             }
         }
@@ -1402,6 +1429,20 @@ test "suffix runs" {
     const d = (try findOnce("ab*c", "xxabbbc")).?;
     try std.testing.expectEqual(@as(usize, 2), d.start);
     try std.testing.expectEqual(@as(usize, 7), d.end);
+}
+
+test "word boundaries" {
+    const a = (try findOnce("\\bfoo\\b", "foobar foo")).?;
+    try std.testing.expectEqual(@as(usize, 7), a.start);
+    try std.testing.expectEqual(@as(usize, 10), a.end);
+
+    const b = (try findOnce("\\Boo", "foo")).?;
+    try std.testing.expectEqual(@as(usize, 1), b.start);
+    try std.testing.expectEqual(@as(usize, 3), b.end);
+
+    const c = (try findOnce("\\b\\w+\\b", "  hi  ")).?;
+    try std.testing.expectEqual(@as(usize, 2), c.start);
+    try std.testing.expectEqual(@as(usize, 4), c.end);
 }
 
 test "invalid patterns" {
