@@ -2,3 +2,5 @@
 zig-out/
 *.o
 huntclaw_bench/
+result
+result-*

@@ -28,6 +28,15 @@ Download from `https://ziglang.org/download/`
 If you have `zig` on PATH already, drop the `python3 -m ziglang` prefix and
 just run `zig build --release=fast`.
 
+### Nix
+
+A flake is available for Linux and macOS:
+
+```
+nix run github:tigerlang/huntclaw -- -p TODO src/
+nix profile install github:tigerlang/huntclaw
+```
+
 ## Benchmark
 
 ![huntclaw benchmark](third_party/benchmark.gif)
