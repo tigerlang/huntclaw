@@ -42,6 +42,16 @@ fn looksBinary(data: []const u8) bool {
 const max_file_size = 256 * 1024 * 1024;
 const parallel_threshold = 8;
 
+pub const SeenFiles = struct {
+    map: std.StringHashMap(void),
+    allocator: std.mem.Allocator,
+};
+
+fn markSeen(seen: *SeenFiles, key: []const u8) !bool {
+    const gop = try seen.map.getOrPut(key);
+    return !gop.found_existing;
+}
+
 pub fn process(
     gpa: std.mem.Allocator,
     io: Io,
@@ -52,6 +62,7 @@ pub fn process(
     stats: *search.Stats,
     stdout: *Io.Writer,
     stderr: *Io.Writer,
+    seen_files: ?*SeenFiles,
 ) !void {
     const cwd = Dir.cwd();
     const stat = cwd.statFile(io, path, .{}) catch |err| {
@@ -60,8 +71,17 @@ pub fn process(
         return;
     };
 
+    var canon_root: []const u8 = path;
+    if (seen_files) |seen| {
+        const resolved = cwd.realPathFileAlloc(io, path, seen.allocator) catch null;
+        if (resolved) |r| canon_root = r;
+    }
+
     if (stat.kind != .directory) {
-        try processFile(gpa, io, path, compiled, replacement, opts, stats, stdout);
+        if (seen_files) |seen| {
+            if (!try markSeen(seen, canon_root)) return;
+        }
+        try processFile(gpa, io, path, compiled, replacement, opts, stats, stdout, stderr);
         return;
     }
 
@@ -70,14 +90,14 @@ pub fn process(
         for (files.items) |f| gpa.free(f);
         files.deinit(gpa);
     }
-    try collect(gpa, io, path, opts, &files, stats, stderr, 0, "");
+    try collect(gpa, io, path, opts, &files, stats, stderr, 0, "", canon_root, seen_files);
 
     if (files.items.len < parallel_threshold) {
-        for (files.items) |f| try processFile(gpa, io, f, compiled, replacement, opts, stats, stdout);
+        for (files.items) |f| try processFile(gpa, io, f, compiled, replacement, opts, stats, stdout, stderr);
         return;
     }
 
-    try processParallel(gpa, io, files.items, compiled, replacement, opts, stats, stdout);
+    try processParallel(gpa, io, files.items, compiled, replacement, opts, stats, stdout, stderr);
 }
 
 fn collect(
@@ -90,6 +110,8 @@ fn collect(
     stderr: *Io.Writer,
     depth: usize,
     rel: []const u8,
+    root: []const u8,
+    seen_files: ?*SeenFiles,
 ) !void {
     var dir = Dir.cwd().openDir(io, dir_path, .{ .iterate = true }) catch |err| {
         stats.incErrors();
@@ -110,13 +132,20 @@ fn collect(
             if (rcfile.anyMatch(opts.excludes, child_rel)) continue;
             const sub = try std.fs.path.join(gpa, &.{ dir_path, entry.name });
             defer gpa.free(sub);
-            try collect(gpa, io, sub, opts, files, stats, stderr, depth + 1, child_rel);
+            try collect(gpa, io, sub, opts, files, stats, stderr, depth + 1, child_rel, root, seen_files);
         } else if (entry.kind == .file) {
             if (!extMatches(entry.name, opts.exts)) continue;
             const child_rel = if (rel.len == 0) entry.name else try std.fs.path.join(gpa, &.{ rel, entry.name });
             defer if (rel.len != 0) gpa.free(child_rel);
             if (rcfile.anyMatch(opts.excludes, child_rel)) continue;
             const full = try std.fs.path.join(gpa, &.{ dir_path, entry.name });
+            if (seen_files) |seen| {
+                const key = try std.fs.path.resolve(seen.allocator, &.{ root, child_rel });
+                if (!try markSeen(seen, key)) {
+                    gpa.free(full);
+                    continue;
+                }
+            }
             try files.append(gpa, full);
         }
     }
@@ -133,13 +162,14 @@ const Worker = struct {
     stats: *search.Stats,
     out_mutex: *Io.Mutex,
     stdout: *Io.Writer,
+    stderr: *Io.Writer,
 
     fn run(self: *Worker) void {
         var line_buf: [4096]u8 = undefined;
         while (true) {
             const idx = self.next.fetchAdd(1, .monotonic);
             if (idx >= self.files.len) break;
-            processFileBuffered(self.gpa, self.io, self.files[idx], self.compiled, self.replacement, self.opts, self.stats, &line_buf, self.out_mutex, self.stdout);
+            processFileBuffered(self.gpa, self.io, self.files[idx], self.compiled, self.replacement, self.opts, self.stats, &line_buf, self.out_mutex, self.stdout, self.stderr);
         }
     }
 };
@@ -153,6 +183,7 @@ fn processParallel(
     opts: *const search.Options,
     stats: *search.Stats,
     stdout: *Io.Writer,
+    stderr: *Io.Writer,
 ) !void {
     const cpu_count = std.Thread.getCpuCount() catch 4;
     const n_threads = @max(1, @min(cpu_count, files.len));
@@ -169,6 +200,7 @@ fn processParallel(
         .stats = stats,
         .out_mutex = &out_mutex,
         .stdout = stdout,
+        .stderr = stderr,
     };
 
     const threads = try gpa.alloc(std.Thread, n_threads - 1);
@@ -190,10 +222,11 @@ fn processFile(
     opts: *const search.Options,
     stats: *search.Stats,
     stdout: *Io.Writer,
+    stderr: *Io.Writer,
 ) !void {
     var dummy_mutex = Io.Mutex.init;
     var line_buf: [4096]u8 = undefined;
-    processFileBuffered(gpa, io, path, compiled, replacement, opts, stats, &line_buf, &dummy_mutex, stdout);
+    processFileBuffered(gpa, io, path, compiled, replacement, opts, stats, &line_buf, &dummy_mutex, stdout, stderr);
 }
 
 const mmap_min_size = 64 * 1024;
@@ -286,6 +319,7 @@ fn processFileBuffered(
     line_buf: []u8,
     out_mutex: *Io.Mutex,
     stdout: *Io.Writer,
+    stderr: *Io.Writer,
 ) void {
     const will_write = !opts.pattern_only and !opts.dry_run;
     const mode: Dir.OpenFileOptions.Mode = if (will_write) .read_write else .read_only;
@@ -297,12 +331,12 @@ fn processFileBuffered(
         if (err == error.FileTooLarge) {
             const size = (Dir.cwd().statFile(io, path, .{}) catch null);
             if (size) |s| {
-                stdout.print("huntclaw: skipping {s}: {d} bytes exceeds the {d} byte limit (huntclaw reads whole files into memory, no streaming)\n", .{ path, s.size, max_file_size }) catch {};
+                stderr.print("huntclaw: skipping {s}: {d} bytes exceeds the {d} byte limit (huntclaw reads whole files into memory, no streaming)\n", .{ path, s.size, max_file_size }) catch {};
             } else {
-                stdout.print("huntclaw: skipping {s}: file exceeds the {d} byte limit\n", .{ path, max_file_size }) catch {};
+                stderr.print("huntclaw: skipping {s}: file exceeds the {d} byte limit\n", .{ path, max_file_size }) catch {};
             }
         } else {
-            stdout.print("huntclaw: cannot read {s}: {t}\n", .{ path, err }) catch {};
+            stderr.print("huntclaw: cannot read {s}: {t}\n", .{ path, err }) catch {};
         }
         return;
     }) orelse return;
@@ -349,7 +383,7 @@ fn processFileBuffered(
         stats.incErrors();
         out_mutex.lockUncancelable(io);
         defer out_mutex.unlock(io);
-        stdout.print("huntclaw: cannot process {s}: out of memory\n", .{path}) catch {};
+        stderr.print("huntclaw: cannot process {s}: out of memory\n", .{path}) catch {};
         return;
     };
     defer result.deinit(gpa);
@@ -372,7 +406,7 @@ fn processFileBuffered(
             stats.incErrors();
             out_mutex.lockUncancelable(io);
             defer out_mutex.unlock(io);
-            stdout.print("huntclaw: backup failed for {s}, skipping write: {t}\n", .{ path, err }) catch {};
+            stderr.print("huntclaw: backup failed for {s}, skipping write: {t}\n", .{ path, err }) catch {};
             return;
         };
     }
@@ -381,7 +415,7 @@ fn processFileBuffered(
         stats.incErrors();
         out_mutex.lockUncancelable(io);
         defer out_mutex.unlock(io);
-        stdout.print("huntclaw: failed to write {s}\n", .{path}) catch {};
+        stderr.print("huntclaw: failed to write {s}\n", .{path}) catch {};
         return;
     };
     file.setLength(io, result.output.len) catch {};

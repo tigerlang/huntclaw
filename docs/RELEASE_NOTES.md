@@ -1,5 +1,14 @@
 # Release Notes
 
+## v1.2.1
+
+- fix: regex scanning stopped at the first position with no live threads, dropping later matches for nullable, anchored, and word-boundary patterns
+- fix: greedy suffix runs like `.+_`, `a*a`, and `a+a` were shortened by the direct matcher; ambiguous runs now use the Pike VM
+- fix: the needle prefilter ignored its offset, missing matches or returning shifted spans
+- fix: per-file read, size, backup, and write errors now go to stderr so `--stats-only` JSON stays valid
+- fix: duplicate files across multiple roots were still processed twice; paths are now deduplicated after canonicalization
+
+
 ## v1.2
 
 - feat: word-boundary assertions `\b` and `\B` in the regex engine

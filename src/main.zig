@@ -3,7 +3,7 @@ const search = @import("search.zig");
 const walk = @import("walk.zig");
 const rcfile = @import("rcfile.zig");
 
-const version = "1.2";
+const version = "1.2.1";
 
 const usage =
     \\huntclaw - fast find-and-replace
@@ -198,10 +198,18 @@ pub fn main(init: std.process.Init) !u8 {
     var stats = search.Stats{};
     var seen_paths = std.StringHashMap(void).init(gpa);
     defer seen_paths.deinit();
+    var seen_arena = std.heap.ArenaAllocator.init(gpa);
+    defer seen_arena.deinit();
+    var seen_files = walk.SeenFiles{
+        .map = std.StringHashMap(void).init(gpa),
+        .allocator = seen_arena.allocator(),
+    };
+    defer seen_files.map.deinit();
+    const dedup_files = paths.items.len > 1;
     for (paths.items) |p| {
         const gop = try seen_paths.getOrPut(p);
         if (gop.found_existing) continue;
-        try walk.process(gpa, io, p, &compiled, replacement orelse "", &opts, &stats, stdout, stderr);
+        try walk.process(gpa, io, p, &compiled, replacement orelse "", &opts, &stats, stdout, stderr, if (dedup_files) &seen_files else null);
     }
 
     const m = stats.matches.load(.monotonic);

@@ -763,6 +763,10 @@ fn detectSuffixRun(root: *const Node, arena: std.mem.Allocator, gpa: std.mem.All
             else => unreachable,
         };
     }
+    if (atomAt(&run, suffix[0], false)) {
+        gpa.free(suffix);
+        return null;
+    }
     const rare = chooseRare(suffix) orelse {
         gpa.free(suffix);
         return null;
@@ -1227,11 +1231,18 @@ pub const Regex = struct {
 
     fn findNeedle(self: *const Regex, scratch: *Scratch, input: []const u8, from: usize) ?Span {
         const needle = self.needle orelse return null;
-        var search = from;
+        const offset = self.needle_offset;
+        if (from > input.len or offset > input.len - from) return null;
+        var search = from + offset;
         while (true) {
-            const start = findRare(input, search, needle, self.needle_rare, self.needle_rare_offset) orelse return null;
-            if (self.execute(scratch, input, start, true)) |span| return span;
-            search = start + 1;
+            const needle_start = findRare(input, search, needle, self.needle_rare, self.needle_rare_offset) orelse return null;
+            const start = needle_start - offset;
+            if (start >= from) {
+                if (self.execute(scratch, input, start, true)) |span| {
+                    if (span.start >= from) return span;
+                }
+            }
+            search = needle_start + 1;
         }
     }
 
@@ -1325,7 +1336,13 @@ pub const Regex = struct {
                 }
             }
 
-            if (pos >= input.len or nlen == 0) break;
+            if (pos >= input.len) break;
+            if (nlen == 0) {
+                if (seed_only or matched != null) break;
+                clen = 0;
+                pos += 1;
+                continue;
+            }
 
             const tmp = scratch.clist;
             scratch.clist = scratch.nlist;
@@ -1359,6 +1376,21 @@ fn findOnce(pattern: []const u8, input: []const u8) !?Span {
     var scratch = try Scratch.init(std.testing.allocator, re.prog.len);
     defer scratch.deinit();
     return re.find(&scratch, input, 0);
+}
+
+fn countOnce(pattern: []const u8, input: []const u8) !usize {
+    var re = try Regex.compile(std.testing.allocator, pattern, false);
+    defer re.deinit();
+    var scratch = try Scratch.init(std.testing.allocator, re.prog.len);
+    defer scratch.deinit();
+    var n: usize = 0;
+    var pos: usize = 0;
+    while (re.find(&scratch, input, pos)) |span| {
+        n += 1;
+        pos = if (span.end > span.start) span.end else span.end + 1;
+        if (pos > input.len) break;
+    }
+    return n;
 }
 
 test "literals, dot and classes" {
@@ -1443,6 +1475,41 @@ test "word boundaries" {
     const c = (try findOnce("\\b\\w+\\b", "  hi  ")).?;
     try std.testing.expectEqual(@as(usize, 2), c.start);
     try std.testing.expectEqual(@as(usize, 4), c.end);
+}
+
+test "nullable and zero-width scan continuation" {
+    try std.testing.expectEqual(@as(usize, 4), try countOnce("\\b", "abc def\n"));
+    try std.testing.expectEqual(@as(usize, 2), try countOnce("\\B", "abc"));
+    try std.testing.expectEqual(@as(usize, 1), try countOnce("$", "abc"));
+    try std.testing.expectEqual(@as(usize, 3), try countOnce("^", "one\ntwo\nthree"));
+}
+
+test "ambiguous suffix runs stay greedy" {
+    const a = (try findOnce(".+_", "a___--")).?;
+    try std.testing.expectEqual(@as(usize, 0), a.start);
+    try std.testing.expectEqual(@as(usize, 4), a.end);
+
+    const b = (try findOnce("a*a", "aa")).?;
+    try std.testing.expectEqual(@as(usize, 0), b.start);
+    try std.testing.expectEqual(@as(usize, 2), b.end);
+
+    const c = (try findOnce("a+a", "aaa")).?;
+    try std.testing.expectEqual(@as(usize, 0), c.start);
+    try std.testing.expectEqual(@as(usize, 3), c.end);
+}
+
+test "needle offset shifts candidate start" {
+    const a = (try findOnce("\\dabc?", "1abc")).?;
+    try std.testing.expectEqual(@as(usize, 0), a.start);
+    try std.testing.expectEqual(@as(usize, 4), a.end);
+
+    const b = (try findOnce("[a-cA-C]1.?", "a1b")).?;
+    try std.testing.expectEqual(@as(usize, 0), b.start);
+    try std.testing.expectEqual(@as(usize, 3), b.end);
+
+    const c = (try findOnce("[ac]c.?", "accb\n")).?;
+    try std.testing.expectEqual(@as(usize, 0), c.start);
+    try std.testing.expectEqual(@as(usize, 3), c.end);
 }
 
 test "invalid patterns" {
