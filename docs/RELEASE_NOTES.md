@@ -1,5 +1,11 @@
 # Release Notes
 
+## v1.2
+
+- feat: word-boundary assertions `\b` and `\B` in the regex engine
+- fix: anchored exclude patterns like `/build/` matched at every depth instead of only the root
+
+
 ## v1.1
 
 - perf: rare-byte SIMD prefilter for literal and regex searches, with a scalar BMH fallback

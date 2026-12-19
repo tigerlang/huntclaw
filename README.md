@@ -97,6 +97,7 @@ huntclaw init                             # scaffold a .huntclaw-rc template
 huntclaw -r -p '\d+' src/                 # regex search for numbers
 huntclaw -r '^old' 'new' .                # regex replace at line starts
 huntclaw -r -p '(TODO|FIXME)' .           # regex alternation
+huntclaw -r '\bfoo\b' bar .               # replace whole-word regex matches
 ```
 
 Options:
@@ -128,7 +129,7 @@ the dev regex engine described below.
 ## Regex (dev)
 
 `-r`/`--regex` switches the pattern from literal substring matching to a
-small engine covering the six constructs used by nearly all one-line search
+small engine covering the seven constructs used by nearly all one-line search
 patterns:
 
 - `.` — any byte except newline
@@ -136,6 +137,7 @@ patterns:
 - `*`, `+`, `?` — greedy zero-or-more, one-or-more, and optional
 - `( )`, `|` — groups and alternation
 - `^`, `$` — start-of-line and end-of-line anchors
+- `\b`, `\B` — word boundaries (`\bfoo\b` matches whole words)
 - `\d`, `\w`, `\s` (plus `\D`, `\W`, `\S`) — ASCII digit, word, and
   whitespace classes; a backslash also escapes any metacharacter
 
