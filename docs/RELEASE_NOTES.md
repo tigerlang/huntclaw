@@ -1,5 +1,12 @@
 # Release Notes
 
+## v1.3.0
+
+- ci: validate release tags against the source and flake versions before building
+- ci: mark dev tag releases as prerelease and keep stable tags on master
+- ci: build workflow_dispatch releases from the requested tag instead of the branch head
+
+
 ## v1.2.2
 
 - fix: nullable alternatives in the Pike VM lost their priority when both branches reached the same state; the VM now claims states in priority order instead of at push time
