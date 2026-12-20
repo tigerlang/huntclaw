@@ -17,7 +17,7 @@
       mkHuntclaw = pkgs:
         pkgs.stdenvNoCC.mkDerivation {
           pname = "huntclaw";
-          version = "1.2.1";
+          version = "1.2.2";
 
           src = pkgs.lib.cleanSource ./.;
           nativeBuildInputs = [ pkgs.zig ];
