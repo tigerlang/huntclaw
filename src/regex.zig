@@ -932,7 +932,7 @@ pub const Scratch = struct {
         errdefer gpa.free(nlist);
         const seen = try gpa.alloc(u64, states);
         errdefer gpa.free(seen);
-        const stack = try gpa.alloc(usize, states);
+        const stack = try gpa.alloc(usize, states * 2 + 2);
         errdefer gpa.free(stack);
         @memset(seen, 0);
         return .{
@@ -964,61 +964,43 @@ fn addThread(
     input: []const u8,
     pos: usize,
 ) void {
-    if (seen[pc0] == gen) return;
-    seen[pc0] = gen;
     stack[0] = pc0;
     var sp: usize = 1;
     while (sp > 0) {
         sp -= 1;
         const pc = stack[sp];
+        if (seen[pc] == gen) continue;
+        seen[pc] = gen;
         const inst = prog[pc];
         switch (inst.op) {
             .jmp => {
-                if (seen[inst.x] != gen) {
-                    seen[inst.x] = gen;
-                    stack[sp] = inst.x;
-                    sp += 1;
-                }
+                stack[sp] = inst.x;
+                sp += 1;
             },
             .split => {
-                if (seen[inst.y] != gen) {
-                    seen[inst.y] = gen;
-                    stack[sp] = inst.y;
-                    sp += 1;
-                }
-                if (seen[inst.x] != gen) {
-                    seen[inst.x] = gen;
-                    stack[sp] = inst.x;
-                    sp += 1;
-                }
+                stack[sp] = inst.y;
+                sp += 1;
+                stack[sp] = inst.x;
+                sp += 1;
             },
             .begin => {
                 if (pos == 0 or input[pos - 1] == '\n') {
-                    if (seen[inst.x] != gen) {
-                        seen[inst.x] = gen;
-                        stack[sp] = inst.x;
-                        sp += 1;
-                    }
+                    stack[sp] = inst.x;
+                    sp += 1;
                 }
             },
             .end => {
                 if (pos == input.len or input[pos] == '\n') {
-                    if (seen[inst.x] != gen) {
-                        seen[inst.x] = gen;
-                        stack[sp] = inst.x;
-                        sp += 1;
-                    }
+                    stack[sp] = inst.x;
+                    sp += 1;
                 }
             },
             .word_boundary => {
                 const prev_word = pos > 0 and setHas(&word_set, input[pos - 1]);
                 const next_word = pos < input.len and setHas(&word_set, input[pos]);
                 if ((prev_word != next_word) == (inst.c != 0)) {
-                    if (seen[inst.x] != gen) {
-                        seen[inst.x] = gen;
-                        stack[sp] = inst.x;
-                        sp += 1;
-                    }
+                    stack[sp] = inst.x;
+                    sp += 1;
                 }
             },
             else => {
@@ -1510,6 +1492,11 @@ test "needle offset shifts candidate start" {
     const c = (try findOnce("[ac]c.?", "accb\n")).?;
     try std.testing.expectEqual(@as(usize, 0), c.start);
     try std.testing.expectEqual(@as(usize, 3), c.end);
+}
+
+test "nullable alternatives keep priority" {
+    try std.testing.expectEqual(@as(usize, 4), try countOnce("(\\B|\\w\\s)?", "aa "));
+    try std.testing.expectEqual(@as(usize, 4), try countOnce("(\\B|\\w\\s)?", "abc"));
 }
 
 test "invalid patterns" {
