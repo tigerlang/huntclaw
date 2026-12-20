@@ -49,7 +49,7 @@ occurrences, not matching lines, and every tool is asked to produce the
 same, minimal amount of output: `rg --count-matches --null-data` and `grep
 -c` instead of `-o | wc -l`, which used to force ripgrep to print every
 match through a second process — that was comparing output volume, not
-search speed. All numbers below came straight out of `huntclaw_bench.py`,
+search speed. All numbers below came straight out of `third_party/huntclaw_bench.py`,
 unedited.
 
 **Search** (ms, min of 25 runs):
@@ -78,9 +78,18 @@ both pay per-process startup cost 4200 times over).
 
 Full methodology and raw numbers are reproducible: generate the datasets
 described in the table, run each tool with warmup, take the minimum of
-several runs. Run `huntclaw_bench.py` yourself to check these numbers on
+several runs. Run `third_party/huntclaw_bench.py` yourself to check these numbers on
 your own machine — pass `RIPGREP_BIN`/`GREP_BIN`/`HUNTCLAW_BIN` env vars if
 those binaries aren't on your PATH under their usual names.
+
+## Fuzzing
+
+`third_party/huntclaw_fuzz.py` compares literal and regex search/replace
+against Python reference implementations and checks the CLI for crashes:
+
+```
+python3 third_party/huntclaw_fuzz.py --iterations 300
+```
 
 ## Usage
 

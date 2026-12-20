@@ -1,7 +1,10 @@
 import subprocess, time, statistics, shutil, os, sys, random
 from collections import defaultdict
 
-HC = os.environ.get("HUNTCLAW_BIN", "./zig-out/bin/huntclaw")
+HC = os.environ.get(
+    "HUNTCLAW_BIN",
+    os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "zig-out", "bin", "huntclaw"),
+)
 RG = os.environ.get("RIPGREP_BIN", "rg")
 GREP = os.environ.get("GREP_BIN", "grep")
 BASE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "huntclaw_bench")
