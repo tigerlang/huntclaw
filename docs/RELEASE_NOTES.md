@@ -1,5 +1,15 @@
 # Release Notes
 
+## v1.2.2
+
+- fix: nullable alternatives in the Pike VM lost their priority when both branches reached the same state; the VM now claims states in priority order instead of at push time
+- fix: exclude patterns ending in `/` also excluded regular files with that name; directory-only patterns now require a directory
+- fix: running without a pattern returned exit code 1 instead of the documented 2 for invalid arguments
+- build: the Nix flake builds from source with the nixpkgs Zig instead of fetching prebuilt release tarballs
+- test: add a differential fuzzer for literal and regex search/replace
+- chore: move the benchmark script to third_party/
+
+
 ## v1.2.1
 
 - fix: regex scanning stopped at the first position with no live threads, dropping later matches for nullable, anchored, and word-boundary patterns
