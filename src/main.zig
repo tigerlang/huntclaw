@@ -179,7 +179,7 @@ pub fn main(init: std.process.Init) !u8 {
 
     if (pattern == null) {
         try stderr.writeAll(usage);
-        return 1;
+        return 2;
     }
     if (!opts.pattern_only and replacement == null) {
         return fail(stderr, "missing replacement argument (use -p for search-only mode)");
