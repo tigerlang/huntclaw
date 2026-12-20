@@ -46,13 +46,14 @@ pub fn load(gpa: std.mem.Allocator, io: std.Io, dir: std.Io.Dir) !?Rc {
 
 // gitignore-style: * matches within a segment, ** matches across segments,
 // trailing / anchors to directory names, leading / anchors to path start
-pub fn matches(pattern: []const u8, path: []const u8) bool {
+pub fn matches(pattern: []const u8, path: []const u8, is_dir: bool) bool {
     var pat = pattern;
     var dir_only = false;
     if (std.mem.endsWith(u8, pat, "/")) {
         dir_only = true;
         pat = pat[0 .. pat.len - 1];
     }
+    if (dir_only and !is_dir) return false;
     const anchored = std.mem.startsWith(u8, pat, "/");
     if (anchored) pat = pat[1..];
 
@@ -121,9 +122,18 @@ fn segmentGlob(pat: []const u8, name: []const u8) bool {
     return pi == pat.len;
 }
 
-pub fn anyMatch(patterns: []const []const u8, path: []const u8) bool {
+pub fn anyMatch(patterns: []const []const u8, path: []const u8, is_dir: bool) bool {
     for (patterns) |p| {
-        if (matches(p, path)) return true;
+        if (matches(p, path, is_dir)) return true;
     }
     return false;
+}
+
+test "directory-only patterns skip regular files" {
+    try std.testing.expect(matches("vendor/", "vendor", true));
+    try std.testing.expect(!matches("vendor/", "other/vendor", false));
+    try std.testing.expect(matches("vendor/", "other/vendor", true));
+    try std.testing.expect(matches("/build/", "build", true));
+    try std.testing.expect(!matches("/build/", "build", false));
+    try std.testing.expect(!matches("/build/", "sub/build", true));
 }

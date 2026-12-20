@@ -129,7 +129,7 @@ fn collect(
             }
             const child_rel = if (rel.len == 0) entry.name else try std.fs.path.join(gpa, &.{ rel, entry.name });
             defer if (rel.len != 0) gpa.free(child_rel);
-            if (rcfile.anyMatch(opts.excludes, child_rel)) continue;
+            if (rcfile.anyMatch(opts.excludes, child_rel, true)) continue;
             const sub = try std.fs.path.join(gpa, &.{ dir_path, entry.name });
             defer gpa.free(sub);
             try collect(gpa, io, sub, opts, files, stats, stderr, depth + 1, child_rel, root, seen_files);
@@ -137,7 +137,7 @@ fn collect(
             if (!extMatches(entry.name, opts.exts)) continue;
             const child_rel = if (rel.len == 0) entry.name else try std.fs.path.join(gpa, &.{ rel, entry.name });
             defer if (rel.len != 0) gpa.free(child_rel);
-            if (rcfile.anyMatch(opts.excludes, child_rel)) continue;
+            if (rcfile.anyMatch(opts.excludes, child_rel, false)) continue;
             const full = try std.fs.path.join(gpa, &.{ dir_path, entry.name });
             if (seen_files) |seen| {
                 const key = try std.fs.path.resolve(seen.allocator, &.{ root, child_rel });
