@@ -1,5 +1,6 @@
 const std = @import("std");
 const regex = @import("regex.zig");
+const casefold = @import("casefold.zig");
 
 pub const Options = struct {
     pattern_only: bool = false,
@@ -47,6 +48,25 @@ fn eqCase(a: u8, b: u8, ci: bool) bool {
 
 pub const Span = regex.Span;
 
+fn hasNonAscii(bytes: []const u8) bool {
+    for (bytes) |b| {
+        if (b >= 0x80) return true;
+    }
+    return false;
+}
+
+fn foldPattern(gpa: std.mem.Allocator, pattern: []const u8) ![]u21 {
+    var list = std.ArrayList(u21).empty;
+    errdefer list.deinit(gpa);
+    var pos: usize = 0;
+    while (pos < pattern.len) {
+        const decoded = casefold.decode(pattern, pos);
+        try list.append(gpa, casefold.fold(decoded.cp));
+        pos += decoded.len;
+    }
+    return list.toOwnedSlice(gpa);
+}
+
 pub const Compiled = struct {
     pattern: []const u8,
     ignore_case: bool,
@@ -56,11 +76,19 @@ pub const Compiled = struct {
     rare_byte: u8 = 0,
     rare_offset: usize = 0,
     use_rare: bool = false,
+    allocator: std.mem.Allocator = undefined,
+    folded_pattern: []u21 = &.{},
+    use_folded: bool = false,
 
     pub fn init(gpa: std.mem.Allocator, pattern: []const u8, ignore_case: bool, use_regex: bool) !Compiled {
-        var compiled = Compiled{ .pattern = pattern, .ignore_case = ignore_case };
+        var compiled = Compiled{ .pattern = pattern, .ignore_case = ignore_case, .allocator = gpa };
         if (use_regex) {
             compiled.regex = try regex.Regex.compile(gpa, pattern, ignore_case);
+            return compiled;
+        }
+        if (ignore_case and hasNonAscii(pattern) and std.unicode.utf8ValidateSlice(pattern)) {
+            compiled.folded_pattern = try foldPattern(gpa, pattern);
+            compiled.use_folded = true;
             return compiled;
         }
 
@@ -88,6 +116,7 @@ pub const Compiled = struct {
 
     pub fn deinit(self: *Compiled) void {
         if (self.regex) |*r| r.deinit();
+        if (self.folded_pattern.len > 0) self.allocator.free(self.folded_pattern);
     }
 };
 
@@ -143,8 +172,29 @@ pub const Matcher = struct {
         return null;
     }
 
+    fn findFolded(self: *const Matcher, haystack: []const u8, from: usize) ?Span {
+        const pattern = self.compiled.folded_pattern;
+        if (pattern.len == 0 or from >= haystack.len) return null;
+        var pos = from;
+        while (pos < haystack.len) {
+            const start = pos;
+            var j: usize = 0;
+            while (j < pattern.len and pos < haystack.len) : (j += 1) {
+                const decoded = casefold.decode(haystack, pos);
+                if (casefold.fold(decoded.cp) != pattern[j]) break;
+                pos += decoded.len;
+            }
+            if (j == pattern.len) return .{ .start = start, .end = pos };
+            pos = start;
+            const decoded = casefold.decode(haystack, pos);
+            pos += decoded.len;
+        }
+        return null;
+    }
+
     pub fn findSpan(self: *Matcher, haystack: []const u8, from: usize) ?Span {
         if (self.compiled.regex) |*r| return r.find(&self.scratch, haystack, from);
+        if (self.compiled.use_folded) return self.findFolded(haystack, from);
         const idx = self.findLiteral(haystack, from) orelse return null;
         return .{ .start = idx, .end = idx + self.compiled.pattern.len };
     }

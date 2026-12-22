@@ -1,4 +1,5 @@
 const std = @import("std");
+const casefold = @import("casefold.zig");
 
 const Error = error{ InvalidRegex, OutOfMemory };
 
@@ -306,6 +307,24 @@ const Parser = struct {
         return node;
     }
 
+    fn makeFoldedLiteral(self: *Parser, cp: u21) Error!*Node {
+        var variants_buf: [8]u21 = undefined;
+        const variants = casefold.variants(casefold.fold(cp), &variants_buf);
+        var node: ?*Node = null;
+        for (variants) |variant| {
+            var encoded: [4]u8 = undefined;
+            const len = casefold.encode(variant, &encoded);
+            if (len == 0) continue;
+            var seq: ?*Node = null;
+            for (encoded[0..len]) |byte| {
+                const lit = try self.make(.{ .literal = byte });
+                seq = if (seq) |s| try self.make(.{ .concat = .{ .a = s, .b = lit } }) else lit;
+            }
+            if (seq) |s| node = if (node) |n| try self.make(.{ .alt = .{ .a = n, .b = s } }) else s;
+        }
+        return node orelse self.make(.empty);
+    }
+
     fn parseAlt(self: *Parser) Error!*Node {
         var node = try self.parseConcat();
         while (self.pos < self.pattern.len and self.pattern[self.pos] == '|') {
@@ -355,6 +374,11 @@ const Parser = struct {
     fn parseAtom(self: *Parser) Error!*Node {
         if (self.pos >= self.pattern.len) return error.InvalidRegex;
         const c = self.pattern[self.pos];
+        if (self.ignore_case and c >= 0x80) {
+            const decoded = casefold.decode(self.pattern, self.pos);
+            self.pos += decoded.len;
+            return self.makeFoldedLiteral(decoded.cp);
+        }
         self.pos += 1;
         switch (c) {
             '(' => {
@@ -1503,4 +1527,14 @@ test "invalid patterns" {
     try std.testing.expectError(error.InvalidRegex, Regex.compile(std.testing.allocator, "(", false));
     try std.testing.expectError(error.InvalidRegex, Regex.compile(std.testing.allocator, "[a-", false));
     try std.testing.expectError(error.InvalidRegex, Regex.compile(std.testing.allocator, "*a", false));
+}
+
+test "unicode case folding" {
+    var re = try Regex.compile(std.testing.allocator, "привет", true);
+    defer re.deinit();
+    var scratch = try Scratch.init(std.testing.allocator, re.prog.len);
+    defer scratch.deinit();
+    const span = re.find(&scratch, "xxПРИВЕТyy", 0).?;
+    try std.testing.expectEqual(@as(usize, 2), span.start);
+    try std.testing.expectEqual(@as(usize, 14), span.end);
 }
