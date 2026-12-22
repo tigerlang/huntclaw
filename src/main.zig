@@ -13,6 +13,9 @@ const usage =
     \\  huntclaw -p <pattern> [path...]            (search only, no replace)
     \\  huntclaw init                              (create a .huntclaw-rc template)
     \\
+    \\Paths may include '-' to read from standard input. With no paths, piped
+    \\standard input is searched instead of the current directory.
+    \\
     \\Options:
     \\  -p, --pattern-only    only find matches, do not replace
     \\  -i, --ignore-case     case-insensitive match
@@ -185,7 +188,10 @@ pub fn main(init: std.process.Init) !u8 {
         return fail(stderr, "missing replacement argument (use -p for search-only mode)");
     }
 
-    if (paths.items.len == 0) try paths.append(gpa, ".");
+    if (paths.items.len == 0) {
+        const stdin_is_tty = std.Io.File.stdin().isTty(io) catch false;
+        try paths.append(gpa, if (stdin_is_tty) "." else "-");
+    }
     opts.exts = exts.items;
     opts.excludes = excludes.items;
 
@@ -217,6 +223,14 @@ pub fn main(init: std.process.Init) !u8 {
     const fs = stats.files_scanned.load(.monotonic);
     const errs = stats.errors.load(.monotonic);
     const mode: []const u8 = if (opts.pattern_only) "search" else if (opts.dry_run) "dry_run" else "replace";
+
+    var stdin_filter = false;
+    if (!opts.pattern_only and !opts.dry_run and !opts.stats_json) {
+        for (paths.items) |p| {
+            if (std.mem.eql(u8, p, "-")) stdin_filter = true;
+        }
+    }
+    if (stdin_filter) return if (errs > 0) 2 else if (m == 0) 1 else 0;
 
     if (opts.stats_json) {
         try stdout.print(

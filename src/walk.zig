@@ -64,6 +64,10 @@ pub fn process(
     stderr: *Io.Writer,
     seen_files: ?*SeenFiles,
 ) !void {
+    if (std.mem.eql(u8, path, "-")) {
+        processStdin(gpa, io, compiled, replacement, opts, stats, stdout, stderr);
+        return;
+    }
     const cwd = Dir.cwd();
     const stat = cwd.statFile(io, path, .{}) catch |err| {
         stats.incErrors();
@@ -211,6 +215,88 @@ fn processParallel(
     }
     worker.run();
     for (threads) |t| t.join();
+}
+
+fn processStdin(
+    gpa: std.mem.Allocator,
+    io: Io,
+    compiled: *const search.Compiled,
+    replacement: []const u8,
+    opts: *const search.Options,
+    stats: *search.Stats,
+    stdout: *Io.Writer,
+    stderr: *Io.Writer,
+) void {
+    var read_buf: [64 * 1024]u8 = undefined;
+    var reader = Io.File.stdin().readerStreaming(io, &read_buf);
+    const data = reader.interface.allocRemaining(gpa, .limited(max_file_size)) catch |err| {
+        stats.incErrors();
+        stderr.print("huntclaw: cannot read stdin: {t}\n", .{err}) catch {};
+        return;
+    };
+    defer gpa.free(data);
+
+    stats.incFilesScanned();
+    if (data.len == 0) return;
+
+    if (looksBinary(data)) {
+        if (!opts.pattern_only and !opts.dry_run and !opts.stats_json) {
+            stdout.writeAll(data) catch {
+                stats.incErrors();
+            };
+        }
+        return;
+    }
+
+    var matcher = search.Matcher.init(gpa, compiled) catch {
+        stats.incErrors();
+        return;
+    };
+    defer matcher.deinit();
+
+    if (opts.pattern_only) {
+        if (opts.show_lines) {
+            var dummy_mutex = Io.Mutex.init;
+            const n = printMatchLines("-", data, &matcher, &dummy_mutex, io, stdout, opts.quiet);
+            if (n > 0) {
+                stats.addMatches(n);
+                stats.incFilesMatched();
+            }
+            return;
+        }
+        const n = matcher.count(data);
+        if (n > 0) {
+            stats.addMatches(n);
+            stats.incFilesMatched();
+            if (!opts.quiet) {
+                stdout.print("-: {d}\n", .{n}) catch {};
+            }
+        }
+        return;
+    }
+
+    const result = search.replaceAll(gpa, data, &matcher, replacement) catch {
+        stats.incErrors();
+        stderr.writeAll("huntclaw: cannot process stdin: out of memory\n") catch {};
+        return;
+    };
+    defer result.deinit(gpa);
+
+    if (result.matches > 0) {
+        stats.addMatches(result.matches);
+        stats.incFilesMatched();
+    }
+    if (opts.dry_run) {
+        if (!opts.quiet and result.matches > 0) {
+            stdout.print("-: {d} would replace\n", .{result.matches}) catch {};
+        }
+        return;
+    }
+    if (!opts.stats_json) {
+        stdout.writeAll(result.output) catch {
+            stats.incErrors();
+        };
+    }
 }
 
 fn processFile(
