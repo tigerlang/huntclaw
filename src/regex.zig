@@ -220,6 +220,7 @@ const Node = union(enum) {
     class: Class,
     concat: struct { a: *Node, b: *Node },
     alt: struct { a: *Node, b: *Node },
+    group: struct { index: usize, child: *Node },
     star: *Node,
     plus: *Node,
     opt: *Node,
@@ -263,6 +264,7 @@ fn analyze(node: *const Node, ignore_case: bool) Info {
             setUnion(&set, b.first);
             return .{ .first = set, .nullable = a.nullable or b.nullable };
         },
+        .group => |g| return analyze(g.child, ignore_case),
         .star => |child| {
             const c = analyze(child, ignore_case);
             return .{ .first = c.first, .nullable = true };
@@ -293,6 +295,7 @@ const Parser = struct {
     pattern: []const u8,
     pos: usize = 0,
     ignore_case: bool,
+    group_count: usize = 0,
     arena: std.mem.Allocator,
 
     fn make(self: *Parser, node: Node) Error!*Node {
@@ -382,10 +385,12 @@ const Parser = struct {
         self.pos += 1;
         switch (c) {
             '(' => {
+                self.group_count += 1;
+                const index = self.group_count;
                 const inner = try self.parseAlt();
                 if (self.pos >= self.pattern.len or self.pattern[self.pos] != ')') return error.InvalidRegex;
                 self.pos += 1;
-                return inner;
+                return self.make(.{ .group = .{ .index = index, .child = inner } });
             },
             '[' => return self.parseClass(),
             '.' => return self.make(.any),
@@ -530,6 +535,7 @@ fn fixedLen(node: *const Node) ?usize {
             if (a != b) break :blk null;
             break :blk a;
         },
+        .group => |g| fixedLen(g.child),
         .star, .plus, .opt => null,
     };
 }
@@ -806,7 +812,7 @@ fn detectSuffixRun(root: *const Node, arena: std.mem.Allocator, gpa: std.mem.All
     };
 }
 
-const Op = enum { char, any, class, split, jmp, begin, end, word_boundary, match };
+const Op = enum { char, any, class, split, jmp, begin, end, word_boundary, save, match };
 
 const Inst = struct {
     op: Op,
@@ -814,6 +820,7 @@ const Inst = struct {
     set: Class = [_]u8{0} ** 32,
     x: usize = 0,
     y: usize = 0,
+    slot: usize = 0,
 };
 
 const Field = enum { x, y };
@@ -905,6 +912,14 @@ const Compiler = struct {
                 self.prog.items[split].y = r.start;
                 return .{ .start = split, .holes = try self.joinHoles(l.holes, r.holes) };
             },
+            .group => |g| {
+                const save_start = try self.emit(.{ .op = .save, .slot = 2 * (g.index - 1) });
+                const child = try self.compileNode(g.child);
+                self.prog.items[save_start].x = child.start;
+                const save_end = try self.emit(.{ .op = .save, .slot = 2 * (g.index - 1) + 1 });
+                self.patch(child.holes, save_end);
+                return .{ .start = save_start, .holes = try self.oneHole(save_end, .x) };
+            },
             .star => |child| {
                 const split = try self.emit(.{ .op = .split });
                 const c = try self.compileNode(child);
@@ -941,29 +956,56 @@ const Thread = struct {
     start: usize,
 };
 
+const Task = struct {
+    kind: enum { visit, restore },
+    value: usize,
+};
+
 pub const Scratch = struct {
     clist: []Thread,
     nlist: []Thread,
+    caps_a: []usize,
+    caps_b: []usize,
+    work_caps: []usize,
+    undo_slots: []usize,
+    undo_vals: []usize,
+    tasks: []Task,
     seen: []u64,
-    stack: []usize,
+    slots: usize,
     gen: u64 = 0,
     allocator: std.mem.Allocator,
 
-    pub fn init(gpa: std.mem.Allocator, states: usize) !Scratch {
+    pub fn init(gpa: std.mem.Allocator, states: usize, slots: usize) !Scratch {
         const clist = try gpa.alloc(Thread, states);
         errdefer gpa.free(clist);
         const nlist = try gpa.alloc(Thread, states);
         errdefer gpa.free(nlist);
+        const caps_a = try gpa.alloc(usize, states * slots);
+        errdefer gpa.free(caps_a);
+        const caps_b = try gpa.alloc(usize, states * slots);
+        errdefer gpa.free(caps_b);
+        const work_caps = try gpa.alloc(usize, slots);
+        errdefer gpa.free(work_caps);
+        const undo_slots = try gpa.alloc(usize, states + 1);
+        errdefer gpa.free(undo_slots);
+        const undo_vals = try gpa.alloc(usize, states + 1);
+        errdefer gpa.free(undo_vals);
+        const tasks = try gpa.alloc(Task, states * 4 + 8);
+        errdefer gpa.free(tasks);
         const seen = try gpa.alloc(u64, states);
         errdefer gpa.free(seen);
-        const stack = try gpa.alloc(usize, states * 2 + 2);
-        errdefer gpa.free(stack);
         @memset(seen, 0);
         return .{
             .clist = clist,
             .nlist = nlist,
+            .caps_a = caps_a,
+            .caps_b = caps_b,
+            .work_caps = work_caps,
+            .undo_slots = undo_slots,
+            .undo_vals = undo_vals,
+            .tasks = tasks,
             .seen = seen,
-            .stack = stack,
+            .slots = slots,
             .allocator = gpa,
         };
     }
@@ -971,51 +1013,99 @@ pub const Scratch = struct {
     pub fn deinit(self: *Scratch) void {
         self.allocator.free(self.clist);
         self.allocator.free(self.nlist);
+        self.allocator.free(self.caps_a);
+        self.allocator.free(self.caps_b);
+        self.allocator.free(self.work_caps);
+        self.allocator.free(self.undo_slots);
+        self.allocator.free(self.undo_vals);
+        self.allocator.free(self.tasks);
         self.allocator.free(self.seen);
-        self.allocator.free(self.stack);
     }
 };
 
+const unmatched_capture = std.math.maxInt(usize);
+
 fn addThread(
+    scratch: *Scratch,
     prog: []const Inst,
     threads: []Thread,
+    dest_caps: []usize,
     count: *usize,
-    seen: []u64,
     gen: u64,
-    stack: []usize,
     pc0: usize,
     start: usize,
     input: []const u8,
     pos: usize,
+    src_caps: ?[]const usize,
 ) void {
-    stack[0] = pc0;
-    var sp: usize = 1;
+    const slots = scratch.slots;
+    const work = scratch.work_caps;
+    if (slots > 0) {
+        if (src_caps) |src| {
+            @memcpy(work, src);
+        } else {
+            @memset(work, unmatched_capture);
+        }
+    }
+
+    const tasks = scratch.tasks;
+    var sp: usize = 0;
+    tasks[sp] = .{ .kind = .visit, .value = pc0 };
+    sp += 1;
+    var undo_len: usize = 0;
+
     while (sp > 0) {
         sp -= 1;
-        const pc = stack[sp];
-        if (seen[pc] == gen) continue;
-        seen[pc] = gen;
+        const task = tasks[sp];
+        if (task.kind == .restore) {
+            while (undo_len > task.value) {
+                undo_len -= 1;
+                work[scratch.undo_slots[undo_len]] = scratch.undo_vals[undo_len];
+            }
+            continue;
+        }
+        const pc = task.value;
+        if (scratch.seen[pc] == gen) continue;
+        scratch.seen[pc] = gen;
         const inst = prog[pc];
         switch (inst.op) {
             .jmp => {
-                stack[sp] = inst.x;
+                tasks[sp] = .{ .kind = .visit, .value = inst.x };
+                sp += 1;
+            },
+            .save => {
+                if (slots > 0 and inst.slot < slots) {
+                    const mark = undo_len;
+                    scratch.undo_slots[undo_len] = inst.slot;
+                    scratch.undo_vals[undo_len] = work[inst.slot];
+                    undo_len += 1;
+                    work[inst.slot] = pos;
+                    tasks[sp] = .{ .kind = .restore, .value = mark };
+                    sp += 1;
+                }
+                tasks[sp] = .{ .kind = .visit, .value = inst.x };
                 sp += 1;
             },
             .split => {
-                stack[sp] = inst.y;
+                const mark = undo_len;
+                tasks[sp] = .{ .kind = .restore, .value = mark };
                 sp += 1;
-                stack[sp] = inst.x;
+                tasks[sp] = .{ .kind = .visit, .value = inst.y };
+                sp += 1;
+                tasks[sp] = .{ .kind = .restore, .value = mark };
+                sp += 1;
+                tasks[sp] = .{ .kind = .visit, .value = inst.x };
                 sp += 1;
             },
             .begin => {
                 if (pos == 0 or input[pos - 1] == '\n') {
-                    stack[sp] = inst.x;
+                    tasks[sp] = .{ .kind = .visit, .value = inst.x };
                     sp += 1;
                 }
             },
             .end => {
                 if (pos == input.len or input[pos] == '\n') {
-                    stack[sp] = inst.x;
+                    tasks[sp] = .{ .kind = .visit, .value = inst.x };
                     sp += 1;
                 }
             },
@@ -1023,12 +1113,14 @@ fn addThread(
                 const prev_word = pos > 0 and setHas(&word_set, input[pos - 1]);
                 const next_word = pos < input.len and setHas(&word_set, input[pos]);
                 if ((prev_word != next_word) == (inst.c != 0)) {
-                    stack[sp] = inst.x;
+                    tasks[sp] = .{ .kind = .visit, .value = inst.x };
                     sp += 1;
                 }
             },
             else => {
-                threads[count.*] = .{ .pc = pc, .start = start };
+                const idx = count.*;
+                threads[idx] = .{ .pc = pc, .start = start };
+                if (slots > 0) @memcpy(dest_caps[idx * slots .. idx * slots + slots], work);
                 count.* += 1;
             },
         }
@@ -1052,6 +1144,8 @@ pub const Regex = struct {
     needle_rare: u8 = 0,
     needle_rare_offset: usize = 0,
     suffix_run: ?SuffixRun = null,
+    num_groups: usize = 0,
+    slots: usize = 0,
     allocator: std.mem.Allocator,
 
     pub fn compile(gpa: std.mem.Allocator, pattern: []const u8, ignore_case: bool) Error!Regex {
@@ -1061,6 +1155,7 @@ pub const Regex = struct {
 
         var parser = Parser{ .pattern = pattern, .ignore_case = ignore_case, .arena = arena };
         const root = try parser.parse();
+        const num_groups = parser.group_count;
         const info = analyze(root, ignore_case);
 
         var compiler = Compiler{ .arena = arena, .gpa = gpa, .ignore_case = ignore_case };
@@ -1103,6 +1198,8 @@ pub const Regex = struct {
             .run_atom = run_atom,
             .fixed = fixed,
             .suffix_run = suffix_run,
+            .num_groups = num_groups,
+            .slots = num_groups * 2,
             .allocator = gpa,
         };
 
@@ -1244,7 +1341,7 @@ pub const Regex = struct {
             const needle_start = findRare(input, search, needle, self.needle_rare, self.needle_rare_offset) orelse return null;
             const start = needle_start - offset;
             if (start >= from) {
-                if (self.execute(scratch, input, start, true)) |span| {
+                if (self.execute(scratch, input, start, true, null)) |span| {
                     if (span.start >= from) return span;
                 }
             }
@@ -1289,9 +1386,10 @@ pub const Regex = struct {
         }
     }
 
-    fn execute(self: *const Regex, scratch: *Scratch, input: []const u8, from: usize, seed_only: bool) ?Span {
+    fn execute(self: *const Regex, scratch: *Scratch, input: []const u8, from: usize, seed_only: bool, out_caps: ?[]usize) ?Span {
         if (from > input.len) return null;
         const prog = self.prog;
+        const slots = self.slots;
         var clen: usize = 0;
         var nlen: usize = 0;
         var matched: ?Span = null;
@@ -1299,14 +1397,14 @@ pub const Regex = struct {
 
         if (seed_only) {
             scratch.gen += 1;
-            addThread(prog, scratch.clist, &clen, scratch.seen, scratch.gen, scratch.stack, 0, pos, input, pos);
+            addThread(scratch, prog, scratch.clist, scratch.caps_a, &clen, scratch.gen, 0, pos, input, pos, null);
             if (clen == 0) return null;
         }
 
         while (true) {
             if (!seed_only and matched == null) {
                 if (clen == 0) scratch.gen += 1;
-                addThread(prog, scratch.clist, &clen, scratch.seen, scratch.gen, scratch.stack, 0, pos, input, pos);
+                addThread(scratch, prog, scratch.clist, scratch.caps_a, &clen, scratch.gen, 0, pos, input, pos, null);
             }
 
             scratch.gen += 1;
@@ -1315,27 +1413,32 @@ pub const Regex = struct {
             while (i < clen) : (i += 1) {
                 const t = scratch.clist[i];
                 const inst = prog[t.pc];
+                const caps = if (slots > 0) scratch.caps_a[i * slots .. i * slots + slots] else &[_]usize{};
                 switch (inst.op) {
                     .char => {
                         if (pos < input.len) {
                             const hc = if (self.ignore_case) lower(input[pos]) else input[pos];
                             if (hc == inst.c)
-                                addThread(prog, scratch.nlist, &nlen, scratch.seen, scratch.gen, scratch.stack, inst.x, t.start, input, pos + 1);
+                                addThread(scratch, prog, scratch.nlist, scratch.caps_b, &nlen, scratch.gen, inst.x, t.start, input, pos + 1, if (slots > 0) caps else null);
                         }
                     },
                     .any => {
                         if (pos < input.len and input[pos] != '\n')
-                            addThread(prog, scratch.nlist, &nlen, scratch.seen, scratch.gen, scratch.stack, inst.x, t.start, input, pos + 1);
+                            addThread(scratch, prog, scratch.nlist, scratch.caps_b, &nlen, scratch.gen, inst.x, t.start, input, pos + 1, if (slots > 0) caps else null);
                     },
                     .class => {
                         if (pos < input.len and setHas(&inst.set, input[pos]))
-                            addThread(prog, scratch.nlist, &nlen, scratch.seen, scratch.gen, scratch.stack, inst.x, t.start, input, pos + 1);
+                            addThread(scratch, prog, scratch.nlist, scratch.caps_b, &nlen, scratch.gen, inst.x, t.start, input, pos + 1, if (slots > 0) caps else null);
                     },
                     .match => {
                         const span = Span{ .start = t.start, .end = pos };
-                        if (matched) |m| {
-                            if (span.start <= m.start) matched = span;
-                        } else matched = span;
+                        const take = if (matched) |m| span.start <= m.start else true;
+                        if (take) {
+                            matched = span;
+                            if (out_caps) |out| {
+                                if (slots > 0) @memcpy(out[0..slots], caps);
+                            }
+                        }
                         break;
                     },
                     else => {},
@@ -1350,14 +1453,22 @@ pub const Regex = struct {
                 continue;
             }
 
-            const tmp = scratch.clist;
+            const tmp_threads = scratch.clist;
             scratch.clist = scratch.nlist;
-            scratch.nlist = tmp;
+            scratch.nlist = tmp_threads;
+            const tmp_caps = scratch.caps_a;
+            scratch.caps_a = scratch.caps_b;
+            scratch.caps_b = tmp_caps;
             clen = nlen;
             pos += 1;
         }
 
         return matched;
+    }
+
+    pub fn findCaptures(self: *const Regex, scratch: *Scratch, input: []const u8, from: usize, caps: []usize) ?Span {
+        if (self.num_groups == 0) return self.find(scratch, input, from);
+        return self.execute(scratch, input, from, false, caps);
     }
 
     pub fn find(self: *const Regex, scratch: *Scratch, input: []const u8, from: usize) ?Span {
@@ -1366,10 +1477,10 @@ pub const Regex = struct {
         if (self.suffix_run != null) return self.findSuffixRun(input, from);
         if (self.literals.len > 0) return self.findLiteralAlt(input, from);
         if (self.needle != null) return self.findNeedle(scratch, input, from);
-        if (!self.prefilter or self.nullable) return self.execute(scratch, input, from, false);
+        if (!self.prefilter or self.nullable) return self.execute(scratch, input, from, false, null);
         var search = from;
         while (self.nextCandidate(input, search)) |cand| {
-            if (self.execute(scratch, input, cand, true)) |span| return span;
+            if (self.execute(scratch, input, cand, true, null)) |span| return span;
             search = cand + 1;
         }
         return null;
@@ -1379,7 +1490,7 @@ pub const Regex = struct {
 fn findOnce(pattern: []const u8, input: []const u8) !?Span {
     var re = try Regex.compile(std.testing.allocator, pattern, false);
     defer re.deinit();
-    var scratch = try Scratch.init(std.testing.allocator, re.prog.len);
+    var scratch = try Scratch.init(std.testing.allocator, re.prog.len, re.slots);
     defer scratch.deinit();
     return re.find(&scratch, input, 0);
 }
@@ -1387,7 +1498,7 @@ fn findOnce(pattern: []const u8, input: []const u8) !?Span {
 fn countOnce(pattern: []const u8, input: []const u8) !usize {
     var re = try Regex.compile(std.testing.allocator, pattern, false);
     defer re.deinit();
-    var scratch = try Scratch.init(std.testing.allocator, re.prog.len);
+    var scratch = try Scratch.init(std.testing.allocator, re.prog.len, re.slots);
     defer scratch.deinit();
     var n: usize = 0;
     var pos: usize = 0;
@@ -1529,10 +1640,43 @@ test "invalid patterns" {
     try std.testing.expectError(error.InvalidRegex, Regex.compile(std.testing.allocator, "*a", false));
 }
 
-test "unicode case folding" {
-    var re = try Regex.compile(std.testing.allocator, "привет", true);
+test "capture groups" {
+    var re = try Regex.compile(std.testing.allocator, "(a+)(b?)", false);
     defer re.deinit();
-    var scratch = try Scratch.init(std.testing.allocator, re.prog.len);
+    var scratch = try Scratch.init(std.testing.allocator, re.prog.len, re.slots);
+    defer scratch.deinit();
+    var caps: [4]usize = undefined;
+    const span = re.findCaptures(&scratch, "xaaaby", 0, &caps).?;
+    try std.testing.expectEqual(@as(usize, 1), span.start);
+    try std.testing.expectEqual(@as(usize, 5), span.end);
+    try std.testing.expectEqual(@as(usize, 1), caps[0]);
+    try std.testing.expectEqual(@as(usize, 4), caps[1]);
+    try std.testing.expectEqual(@as(usize, 4), caps[2]);
+    try std.testing.expectEqual(@as(usize, 5), caps[3]);
+}
+
+test "unmatched capture group" {
+    var re = try Regex.compile(std.testing.allocator, "(a)(b)?(c)", false);
+    defer re.deinit();
+    var scratch = try Scratch.init(std.testing.allocator, re.prog.len, re.slots);
+    defer scratch.deinit();
+    var caps: [6]usize = undefined;
+    const span = re.findCaptures(&scratch, "ac", 0, &caps).?;
+    try std.testing.expectEqual(@as(usize, 2), span.end);
+    try std.testing.expectEqual(@as(usize, 0), caps[0]);
+    try std.testing.expectEqual(@as(usize, 1), caps[1]);
+    try std.testing.expectEqual(std.math.maxInt(usize), caps[2]);
+    try std.testing.expectEqual(@as(usize, 1), caps[4]);
+    try std.testing.expectEqual(@as(usize, 2), caps[5]);
+}
+
+test "unicode case folding" {
+    const re = try Regex.compile(std.testing.allocator, "привет", true);
+    defer {
+        var copy = re;
+        copy.deinit();
+    }
+    var scratch = try Scratch.init(std.testing.allocator, re.prog.len, re.slots);
     defer scratch.deinit();
     const span = re.find(&scratch, "xxПРИВЕТyy", 0).?;
     try std.testing.expectEqual(@as(usize, 2), span.start);

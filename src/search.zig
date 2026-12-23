@@ -128,7 +128,7 @@ pub const Matcher = struct {
     pub fn init(gpa: std.mem.Allocator, compiled: *const Compiled) !Matcher {
         var matcher = Matcher{ .compiled = compiled };
         if (compiled.regex) |*r| {
-            matcher.scratch = try regex.Scratch.init(gpa, r.prog.len);
+            matcher.scratch = try regex.Scratch.init(gpa, r.prog.len, r.slots);
             matcher.has_scratch = true;
         }
         return matcher;
@@ -197,6 +197,11 @@ pub const Matcher = struct {
         if (self.compiled.use_folded) return self.findFolded(haystack, from);
         const idx = self.findLiteral(haystack, from) orelse return null;
         return .{ .start = idx, .end = idx + self.compiled.pattern.len };
+    }
+
+    pub fn findSpanCaptures(self: *Matcher, haystack: []const u8, from: usize, caps: []usize) ?Span {
+        if (self.compiled.regex) |*r| return r.findCaptures(&self.scratch, haystack, from, caps);
+        return self.findSpan(haystack, from);
     }
 
     pub fn find(self: *Matcher, haystack: []const u8, from: usize) ?usize {
