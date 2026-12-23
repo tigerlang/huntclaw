@@ -46,8 +46,6 @@ fn eqCase(a: u8, b: u8, ci: bool) bool {
     return if (ci) lower(a) == lower(b) else a == b;
 }
 
-pub const Span = regex.Span;
-
 fn hasNonAscii(bytes: []const u8) bool {
     for (bytes) |b| {
         if (b >= 0x80) return true;
@@ -66,6 +64,8 @@ fn foldPattern(gpa: std.mem.Allocator, pattern: []const u8) ![]u21 {
     }
     return list.toOwnedSlice(gpa);
 }
+
+pub const Span = regex.Span;
 
 pub const Compiled = struct {
     pattern: []const u8,
@@ -240,6 +240,197 @@ fn ensureCapacity(allocator: std.mem.Allocator, out: *[]u8, needed: usize) !void
     out.* = try allocator.realloc(out.*, new_cap);
 }
 
+fn appendBytes(allocator: std.mem.Allocator, out: *[]u8, dst: *usize, bytes: []const u8) !void {
+    try ensureCapacity(allocator, out, dst.* + bytes.len);
+    @memcpy(out.*[dst.* .. dst.* + bytes.len], bytes);
+    dst.* += bytes.len;
+}
+
+fn appendByte(allocator: std.mem.Allocator, out: *[]u8, dst: *usize, byte: u8) !void {
+    try ensureCapacity(allocator, out, dst.* + 1);
+    out.*[dst.*] = byte;
+    dst.* += 1;
+}
+
+const Number = struct { value: usize, end: usize };
+
+fn readNumber(bytes: []const u8, start: usize) ?Number {
+    var i = start;
+    var value: usize = 0;
+    while (i < bytes.len and bytes[i] >= '0' and bytes[i] <= '9') : (i += 1) {
+        const digit: usize = bytes[i] - '0';
+        if (value > (std.math.maxInt(usize) - digit) / 10) {
+            value = std.math.maxInt(usize);
+        } else {
+            value = value * 10 + digit;
+        }
+    }
+    if (i == start) return null;
+    return .{ .value = value, .end = i };
+}
+
+pub fn validateReplacement(replacement: []const u8, group_count: usize) bool {
+    var i: usize = 0;
+    while (i < replacement.len) {
+        const c = replacement[i];
+        if (c == '&') {
+            i += 1;
+            continue;
+        }
+        if (c == '$') {
+            if (i + 1 < replacement.len and replacement[i + 1] == '$') {
+                i += 2;
+                continue;
+            }
+            if (i + 1 < replacement.len and replacement[i + 1] == '{') {
+                if (readNumber(replacement, i + 2)) |num| {
+                    if (num.end < replacement.len and replacement[num.end] == '}') {
+                        if (num.value > group_count) return false;
+                        i = num.end + 1;
+                        continue;
+                    }
+                }
+            } else if (readNumber(replacement, i + 1)) |num| {
+                if (num.value > group_count) return false;
+                i = num.end;
+                continue;
+            }
+            i += 1;
+            continue;
+        }
+        if (c == '\\') {
+            if (i + 1 >= replacement.len) {
+                i += 1;
+                continue;
+            }
+            const next = replacement[i + 1];
+            if (next == '\\' or next == '&' or next == '$') {
+                i += 2;
+                continue;
+            }
+            if (next == 'g' and i + 2 < replacement.len and replacement[i + 2] == '<') {
+                if (readNumber(replacement, i + 3)) |num| {
+                    if (num.end < replacement.len and replacement[num.end] == '>') {
+                        if (num.value > group_count) return false;
+                        i = num.end + 1;
+                        continue;
+                    }
+                }
+                i += 2;
+                continue;
+            }
+            if (next >= '0' and next <= '9') {
+                const num = readNumber(replacement, i + 1).?;
+                if (num.value > group_count) return false;
+                i = num.end;
+                continue;
+            }
+            i += 2;
+            continue;
+        }
+        i += 1;
+    }
+    return true;
+}
+
+fn appendGroup(
+    allocator: std.mem.Allocator,
+    out: *[]u8,
+    dst: *usize,
+    index: usize,
+    haystack: []const u8,
+    span: Span,
+    caps: []const usize,
+) !void {
+    if (index == 0) {
+        try appendBytes(allocator, out, dst, haystack[span.start..span.end]);
+        return;
+    }
+    const slot = (index - 1) * 2;
+    if (slot + 1 >= caps.len) return;
+    const start = caps[slot];
+    const end = caps[slot + 1];
+    if (start == std.math.maxInt(usize) or end == std.math.maxInt(usize)) return;
+    if (start > end or end > haystack.len) return;
+    try appendBytes(allocator, out, dst, haystack[start..end]);
+}
+
+fn appendExpanded(
+    allocator: std.mem.Allocator,
+    out: *[]u8,
+    dst: *usize,
+    replacement: []const u8,
+    haystack: []const u8,
+    span: Span,
+    caps: []const usize,
+) !void {
+    var i: usize = 0;
+    while (i < replacement.len) {
+        const c = replacement[i];
+        if (c == '&') {
+            try appendGroup(allocator, out, dst, 0, haystack, span, caps);
+            i += 1;
+            continue;
+        }
+        if (c == '$') {
+            if (i + 1 < replacement.len and replacement[i + 1] == '$') {
+                try appendByte(allocator, out, dst, '$');
+                i += 2;
+                continue;
+            }
+            if (i + 1 < replacement.len and replacement[i + 1] == '{') {
+                if (readNumber(replacement, i + 2)) |num| {
+                    if (num.end < replacement.len and replacement[num.end] == '}') {
+                        try appendGroup(allocator, out, dst, num.value, haystack, span, caps);
+                        i = num.end + 1;
+                        continue;
+                    }
+                }
+            } else if (readNumber(replacement, i + 1)) |num| {
+                try appendGroup(allocator, out, dst, num.value, haystack, span, caps);
+                i = num.end;
+                continue;
+            }
+            try appendByte(allocator, out, dst, '$');
+            i += 1;
+            continue;
+        }
+        if (c == '\\') {
+            if (i + 1 >= replacement.len) {
+                try appendByte(allocator, out, dst, '\\');
+                i += 1;
+                continue;
+            }
+            const next = replacement[i + 1];
+            if (next == '\\' or next == '&' or next == '$') {
+                try appendByte(allocator, out, dst, next);
+                i += 2;
+                continue;
+            }
+            if (next == 'g' and i + 2 < replacement.len and replacement[i + 2] == '<') {
+                if (readNumber(replacement, i + 3)) |num| {
+                    if (num.end < replacement.len and replacement[num.end] == '>') {
+                        try appendGroup(allocator, out, dst, num.value, haystack, span, caps);
+                        i = num.end + 1;
+                        continue;
+                    }
+                }
+            } else if (next >= '0' and next <= '9') {
+                const num = readNumber(replacement, i + 1).?;
+                try appendGroup(allocator, out, dst, num.value, haystack, span, caps);
+                i = num.end;
+                continue;
+            }
+            try appendByte(allocator, out, dst, '\\');
+            try appendByte(allocator, out, dst, next);
+            i += 2;
+            continue;
+        }
+        try appendByte(allocator, out, dst, c);
+        i += 1;
+    }
+}
+
 // builds replaced output into caller-owned buffer, allocator picked by caller
 pub fn replaceAll(allocator: std.mem.Allocator, haystack: []const u8, matcher: *Matcher, replacement: []const u8) !Result {
     const compiled = matcher.compiled;
@@ -250,7 +441,15 @@ pub fn replaceAll(allocator: std.mem.Allocator, haystack: []const u8, matcher: *
         return .{ .output = dup, .buffer = dup, .matches = 0 };
     }
 
-    const first = matcher.findSpan(haystack, 0) orelse {
+    const group_count: usize = if (compiled.regex) |r| r.num_groups else 0;
+    var caps_storage: []usize = &.{};
+    if (group_count > 0) {
+        caps_storage = try allocator.alloc(usize, group_count * 2);
+        defer allocator.free(caps_storage);
+    }
+    const caps: []usize = caps_storage;
+
+    const first = matcher.findSpanCaptures(haystack, 0, caps) orelse {
         const dup = try allocator.dupe(u8, haystack);
         return .{ .output = dup, .buffer = dup, .matches = 0 };
     };
@@ -274,18 +473,17 @@ pub fn replaceAll(allocator: std.mem.Allocator, haystack: []const u8, matcher: *
     var next: ?Span = first;
     while (next) |span| {
         const chunk = haystack[src..span.start];
-        try ensureCapacity(allocator, &out, dst + chunk.len + replacement.len);
-        @memcpy(out[dst .. dst + chunk.len], chunk);
-        dst += chunk.len;
-        @memcpy(out[dst .. dst + replacement.len], replacement);
-        dst += replacement.len;
+        try appendBytes(allocator, &out, &dst, chunk);
+        if (is_regex) {
+            try appendExpanded(allocator, &out, &dst, replacement, haystack, span, caps);
+        } else {
+            try appendBytes(allocator, &out, &dst, replacement);
+        }
         found += 1;
 
         if (span.end == span.start) {
             if (span.end < haystack.len) {
-                try ensureCapacity(allocator, &out, dst + 1);
-                out[dst] = haystack[span.end];
-                dst += 1;
+                try appendByte(allocator, &out, &dst, haystack[span.end]);
                 src = span.end + 1;
                 search_from = span.end + 1;
             } else {
@@ -296,13 +494,11 @@ pub fn replaceAll(allocator: std.mem.Allocator, haystack: []const u8, matcher: *
             src = span.end;
             search_from = span.end;
         }
-        next = matcher.findSpan(haystack, search_from);
+        next = matcher.findSpanCaptures(haystack, search_from, caps);
     }
 
     const tail = haystack[src..];
-    try ensureCapacity(allocator, &out, dst + tail.len);
-    @memcpy(out[dst .. dst + tail.len], tail);
-    dst += tail.len;
+    try appendBytes(allocator, &out, &dst, tail);
 
     return .{ .output = out[0..dst], .buffer = out, .matches = found };
 }

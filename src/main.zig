@@ -200,6 +200,12 @@ pub fn main(init: std.process.Init) !u8 {
         return err;
     };
     defer compiled.deinit();
+    if (!opts.pattern_only) {
+        if (compiled.regex) |r| {
+            if (!search.validateReplacement(replacement.?, r.num_groups))
+                return fail(stderr, "replacement references a group the pattern does not define");
+        }
+    }
 
     var stats = search.Stats{};
     var seen_paths = std.StringHashMap(void).init(gpa);
