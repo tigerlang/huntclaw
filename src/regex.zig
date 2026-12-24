@@ -513,10 +513,145 @@ fn atomOf(node: *const Node) ?Atom {
     };
 }
 
-fn detectRunAtom(root: *const Node) ?Atom {
-    return switch (root.*) {
-        .plus => |child| atomOf(child),
-        else => null,
+const captured_slots_max = 4;
+
+const CaptureSlots = struct {
+    slots: [captured_slots_max]usize = undefined,
+    len: u8 = 0,
+};
+
+fn unwrapGroups(node: *const Node, slots: *CaptureSlots) ?*const Node {
+    var current = node;
+    while (current.* == .group) {
+        const g = current.group;
+        if (slots.len >= captured_slots_max) return null;
+        slots.slots[slots.len] = 2 * (g.index - 1);
+        slots.len += 1;
+        current = g.child;
+    }
+    return current;
+}
+
+fn writeCaptures(capture: *const CaptureSlots, caps: ?[]usize, start: usize, end: usize) void {
+    const out = caps orelse return;
+    var i: usize = 0;
+    while (i < capture.len) : (i += 1) {
+        const slot = capture.slots[i];
+        if (slot + 1 < out.len) {
+            out[slot] = start;
+            out[slot + 1] = end;
+        }
+    }
+}
+
+fn atomEqual(a: *const Atom, b: *const Atom) bool {
+    if (a.kind != b.kind) return false;
+    return switch (a.kind) {
+        .literal => a.byte == b.byte,
+        .any => true,
+        .class => std.mem.eql(u8, &a.set, &b.set),
+    };
+}
+
+const RunFast = struct {
+    atom: Atom,
+    min_run: usize,
+    capture: CaptureSlots = .{},
+};
+
+const PrefixRun = struct {
+    prefix: []u8,
+    run: Atom,
+    min_run: usize,
+    capture: CaptureSlots = .{},
+    rare_byte: u8,
+    rare_offset: usize,
+};
+
+fn detectRunFast(root: *const Node, arena: std.mem.Allocator) Error!?RunFast {
+    var capture = CaptureSlots{};
+    const inner = unwrapGroups(root, &capture) orelse return null;
+    switch (inner.*) {
+        .plus => |child| {
+            const atom = atomOf(child) orelse return null;
+            return .{ .atom = atom, .min_run = 1, .capture = capture };
+        },
+        .star => return null,
+        .concat => {
+            var items = std.ArrayList(*const Node).empty;
+            try flattenConcat(inner, &items, arena);
+            if (items.items.len == 0) return null;
+            var atom: ?Atom = null;
+            var min_run: usize = 0;
+            var has_repeat = false;
+            for (items.items) |item| {
+                switch (item.*) {
+                    .plus => |child| {
+                        const a = atomOf(child) orelse return null;
+                        if (atom) |*existing| {
+                            if (!atomEqual(existing, &a)) return null;
+                        } else atom = a;
+                        min_run += 1;
+                        has_repeat = true;
+                    },
+                    .star => |child| {
+                        const a = atomOf(child) orelse return null;
+                        if (atom) |*existing| {
+                            if (!atomEqual(existing, &a)) return null;
+                        } else atom = a;
+                        has_repeat = true;
+                    },
+                    .literal, .any, .class => {
+                        const a = atomOf(item) orelse return null;
+                        if (atom) |*existing| {
+                            if (!atomEqual(existing, &a)) return null;
+                        } else atom = a;
+                        min_run += 1;
+                    },
+                    else => return null,
+                }
+            }
+            if (!has_repeat or min_run == 0) return null;
+            return .{ .atom = atom.?, .min_run = min_run, .capture = capture };
+        },
+        else => return null,
+    }
+}
+
+fn detectPrefixRun(root: *const Node, arena: std.mem.Allocator, gpa: std.mem.Allocator) Error!?PrefixRun {
+    var items = std.ArrayList(*const Node).empty;
+    try flattenConcat(root, &items, arena);
+    const n = items.items.len;
+    var prefix_len: usize = 0;
+    while (prefix_len < n and isLiteralNode(items.items[prefix_len])) prefix_len += 1;
+    if (prefix_len == 0 or prefix_len + 1 != n) return null;
+
+    var capture = CaptureSlots{};
+    const run_node = unwrapGroups(items.items[prefix_len], &capture) orelse return null;
+    const run_info: struct { atom: Atom, min_run: usize } = switch (run_node.*) {
+        .plus => |child| .{ .atom = atomOf(child) orelse return null, .min_run = 1 },
+        .star => |child| .{ .atom = atomOf(child) orelse return null, .min_run = 0 },
+        else => return null,
+    };
+    if (run_info.min_run == 0) return null;
+
+    const prefix = try gpa.alloc(u8, prefix_len);
+    errdefer gpa.free(prefix);
+    var k: usize = 0;
+    while (k < prefix_len) : (k += 1) {
+        prefix[k] = items.items[k].literal;
+    }
+    const rare = chooseRare(prefix) orelse {
+        gpa.free(prefix);
+        return null;
+    };
+    return .{
+        .prefix = prefix,
+        .run = run_info.atom,
+        .min_run = run_info.min_run,
+        .capture = capture,
+        .rare_byte = rare.byte,
+        .rare_offset = rare.offset,
     };
 }
 
@@ -746,9 +881,11 @@ fn detectFixed(root: *const Node, arena: std.mem.Allocator, gpa: std.mem.Allocat
 
 const SuffixRun = struct {
     prefix: ?Atom,
+    prefix_literal: []u8 = &.{},
     run: Atom,
     min_run: usize,
     suffix: []u8,
+    capture: CaptureSlots = .{},
     rare_byte: u8,
     rare_offset: usize,
 };
@@ -763,7 +900,8 @@ fn detectSuffixRun(root: *const Node, arena: std.mem.Allocator, gpa: std.mem.All
     while (end > 0 and isLiteralNode(items.items[end - 1])) end -= 1;
     if (end == n or end == 0) return null;
 
-    const run_node = items.items[end - 1];
+    var capture = CaptureSlots{};
+    const run_node = unwrapGroups(items.items[end - 1], &capture) orelse return null;
     const run = switch (run_node.*) {
         .plus => |child| atomOf(child) orelse return null,
         .star => |child| atomOf(child) orelse return null,
@@ -775,17 +913,33 @@ fn detectSuffixRun(root: *const Node, arena: std.mem.Allocator, gpa: std.mem.All
         else => unreachable,
     };
 
-    var before = end - 1;
+    const before = end - 1;
     var prefix: ?Atom = null;
+    var prefix_literal: []u8 = &.{};
+    var has_literal_prefix = false;
     if (before > 0) {
-        prefix = atomOf(items.items[before - 1]) orelse return null;
-        before -= 1;
+        var all_literal = true;
+        for (items.items[0..before]) |item| {
+            if (!isLiteralNode(item)) {
+                all_literal = false;
+                break;
+            }
+        }
+        if (all_literal) {
+            has_literal_prefix = true;
+        } else {
+            if (before != 1) return null;
+            prefix = atomOf(items.items[0]) orelse return null;
+        }
     }
-    if (before != 0) return null;
 
     const suffix_len = n - end;
     const suffix = try gpa.alloc(u8, suffix_len);
     errdefer gpa.free(suffix);
+    if (has_literal_prefix) {
+        prefix_literal = try gpa.alloc(u8, before);
+        for (items.items[0..before], 0..) |item, idx| prefix_literal[idx] = item.literal;
+    }
     var k: usize = 0;
     while (k < suffix_len) : (k += 1) {
         suffix[k] = switch (items.items[end + k].*) {
@@ -794,19 +948,23 @@ fn detectSuffixRun(root: *const Node, arena: std.mem.Allocator, gpa: std.mem.All
         };
     }
     if (atomAt(&run, suffix[0], false)) {
+        if (prefix_literal.len > 0) gpa.free(prefix_literal);
         gpa.free(suffix);
         return null;
     }
     const rare = chooseRare(suffix) orelse {
+        if (prefix_literal.len > 0) gpa.free(prefix_literal);
         gpa.free(suffix);
         return null;
     };
 
     return .{
         .prefix = prefix,
+        .prefix_literal = prefix_literal,
         .run = run,
         .min_run = min_run,
         .suffix = suffix,
+        .capture = capture,
         .rare_byte = rare.byte,
         .rare_offset = rare.offset,
     };
@@ -1134,7 +1292,8 @@ pub const Regex = struct {
     prefilter: bool,
     single_first: ?u8,
     first_bytes: [256]bool,
-    run_atom: ?Atom = null,
+    run_fast: ?RunFast = null,
+    prefix_run: ?PrefixRun = null,
     fixed: ?Fixed = null,
     literals: []Literal = &.{},
     literal_buf: []u8 = &.{},
@@ -1163,18 +1322,22 @@ pub const Regex = struct {
         const prog = try compiler.finish(root);
         errdefer gpa.free(prog);
 
-        const run_atom = detectRunAtom(root);
+        const run_fast = try detectRunFast(root, arena);
+        var prefix_run: ?PrefixRun = null;
         var fixed: ?Fixed = null;
         var alt_fast: ?AltFast = null;
         var needle: ?Needle = null;
         var suffix_run: ?SuffixRun = null;
-        if (run_atom == null) {
+        if (run_fast == null) {
             fixed = try detectFixed(root, arena, gpa);
             if (fixed == null and !ignore_case) {
-                alt_fast = try detectLiteralAlt(root, arena, gpa);
-                if (alt_fast == null) {
-                    suffix_run = try detectSuffixRun(root, arena, gpa);
-                    if (suffix_run == null) needle = try detectNeedle(root, arena);
+                prefix_run = try detectPrefixRun(root, arena, gpa);
+                if (prefix_run == null) {
+                    alt_fast = try detectLiteralAlt(root, arena, gpa);
+                    if (alt_fast == null) {
+                        suffix_run = try detectSuffixRun(root, arena, gpa);
+                        if (suffix_run == null) needle = try detectNeedle(root, arena);
+                    }
                 }
             }
         }
@@ -1195,7 +1358,8 @@ pub const Regex = struct {
             .prefilter = !all,
             .single_first = setSingle(&info.first),
             .first_bytes = first_bytes,
-            .run_atom = run_atom,
+            .run_fast = run_fast,
+            .prefix_run = prefix_run,
             .fixed = fixed,
             .suffix_run = suffix_run,
             .num_groups = num_groups,
@@ -1226,7 +1390,11 @@ pub const Regex = struct {
         if (self.literal_buf.len > 0) self.allocator.free(self.literal_buf);
         if (self.literals.len > 0) self.allocator.free(self.literals);
         if (self.alt_table.len > 0) self.allocator.free(self.alt_table);
-        if (self.suffix_run) |sr| self.allocator.free(sr.suffix);
+        if (self.prefix_run) |pr| self.allocator.free(pr.prefix);
+        if (self.suffix_run) |sr| {
+            if (sr.prefix_literal.len > 0) self.allocator.free(sr.prefix_literal);
+            self.allocator.free(sr.suffix);
+        }
         if (self.needle) |n| self.allocator.free(n);
         self.allocator.free(self.prog);
     }
@@ -1241,33 +1409,56 @@ pub const Regex = struct {
         return null;
     }
 
-    fn findRun(self: *const Regex, input: []const u8, from: usize) ?Span {
-        const atom = self.run_atom orelse return null;
+    fn findRun(self: *const Regex, input: []const u8, from: usize, caps: ?[]usize) ?Span {
+        const rf = self.run_fast orelse return null;
         var i = from;
-        while (i < input.len) : (i += 1) {
-            if (!atomAt(&atom, input[i], self.ignore_case)) continue;
+        while (i < input.len) {
+            if (!atomAt(&rf.atom, input[i], self.ignore_case)) {
+                i += 1;
+                continue;
+            }
             const start = i;
             i += 1;
-            while (i < input.len and atomAt(&atom, input[i], self.ignore_case)) : (i += 1) {}
-            return .{ .start = start, .end = i };
+            while (i < input.len and atomAt(&rf.atom, input[i], self.ignore_case)) : (i += 1) {}
+            if (i - start >= rf.min_run) {
+                writeCaptures(&rf.capture, caps, start, i);
+                return .{ .start = start, .end = i };
+            }
         }
         return null;
     }
 
     pub fn countRun(self: *const Regex, input: []const u8) ?usize {
-        const atom = self.run_atom orelse return null;
+        const rf = self.run_fast orelse return null;
         var n: usize = 0;
         var i: usize = 0;
         while (i < input.len) {
-            if (!atomAt(&atom, input[i], self.ignore_case)) {
+            if (!atomAt(&rf.atom, input[i], self.ignore_case)) {
                 i += 1;
                 continue;
             }
-            n += 1;
+            const start = i;
             i += 1;
-            while (i < input.len and atomAt(&atom, input[i], self.ignore_case)) i += 1;
+            while (i < input.len and atomAt(&rf.atom, input[i], self.ignore_case)) i += 1;
+            if (i - start >= rf.min_run) n += 1;
         }
         return n;
+    }
+
+    fn findPrefixRun(self: *const Regex, input: []const u8, from: usize, caps: ?[]usize) ?Span {
+        const pr = self.prefix_run orelse return null;
+        var search = from;
+        while (true) {
+            const start = findRare(input, search, pr.prefix, pr.rare_byte, pr.rare_offset) orelse return null;
+            const run_start = start + pr.prefix.len;
+            var end = run_start;
+            while (end < input.len and atomAt(&pr.run, input[end], self.ignore_case)) : (end += 1) {}
+            if (end - run_start >= pr.min_run) {
+                writeCaptures(&pr.capture, caps, run_start, end);
+                return .{ .start = start, .end = end };
+            }
+            search = start + 1;
+        }
     }
 
     fn matchFixed(self: *const Regex, input: []const u8, start: usize) bool {
@@ -1349,7 +1540,7 @@ pub const Regex = struct {
         }
     }
 
-    fn findSuffixRun(self: *const Regex, input: []const u8, from: usize) ?Span {
+    fn findSuffixRun(self: *const Regex, input: []const u8, from: usize, caps: ?[]usize) ?Span {
         const sr = self.suffix_run orelse return null;
         var search = from;
         while (true) {
@@ -1359,28 +1550,49 @@ pub const Regex = struct {
             while (run_begin > 0 and atomAt(&sr.run, input[run_begin - 1], self.ignore_case)) run_begin -= 1;
 
             var start: ?usize = null;
+            var run_start: usize = 0;
             if (sr.prefix) |prefix| {
                 if (run_begin > 0) {
                     const p = run_begin - 1;
-                    if (p >= from and atomAt(&prefix, input[p], self.ignore_case) and suffix_pos - (p + 1) >= sr.min_run)
+                    if (p >= from and atomAt(&prefix, input[p], self.ignore_case) and suffix_pos - (p + 1) >= sr.min_run) {
                         start = p;
+                        run_start = p + 1;
+                    }
                 }
                 if (start == null) {
                     var p = @max(run_begin, from);
                     while (p + 1 + sr.min_run <= suffix_pos) : (p += 1) {
                         if (atomAt(&prefix, input[p], self.ignore_case)) {
                             start = p;
+                            run_start = p + 1;
                             break;
                         }
                     }
                 }
+            } else if (sr.prefix_literal.len > 0) {
+                const plen = sr.prefix_literal.len;
+                var q = @max(run_begin, from + plen);
+                const q_end = suffix_pos -| sr.min_run;
+                while (q <= q_end) : (q += 1) {
+                    if (q >= plen and std.mem.eql(u8, input[q - plen .. q], sr.prefix_literal)) {
+                        start = q - plen;
+                        run_start = q;
+                        break;
+                    }
+                }
             } else {
                 const p = @max(run_begin, from);
-                if (p + sr.min_run <= suffix_pos) start = p;
+                if (p + sr.min_run <= suffix_pos) {
+                    start = p;
+                    run_start = p;
+                }
             }
 
             if (start) |s| {
-                if (s >= from) return .{ .start = s, .end = suffix_pos + sr.suffix.len };
+                if (s >= from) {
+                    writeCaptures(&sr.capture, caps, run_start, suffix_pos);
+                    return .{ .start = s, .end = suffix_pos + sr.suffix.len };
+                }
             }
             search = suffix_pos + 1;
         }
@@ -1467,14 +1679,26 @@ pub const Regex = struct {
     }
 
     pub fn findCaptures(self: *const Regex, scratch: *Scratch, input: []const u8, from: usize, caps: []usize) ?Span {
+        if (self.run_fast) |rf| {
+            if (rf.capture.len == self.num_groups) return self.findRun(input, from, caps);
+        }
+        if (self.prefix_run) |pr| {
+            if (pr.capture.len == self.num_groups) return self.findPrefixRun(input, from, caps);
+        }
+        if (self.fixed != null and self.num_groups == 0) return self.findFixed(input, from);
+        if (self.suffix_run) |sr| {
+            if (sr.capture.len == self.num_groups) return self.findSuffixRun(input, from, caps);
+        }
+        if (self.literals.len > 0 and self.num_groups == 0) return self.findLiteralAlt(input, from);
         if (self.num_groups == 0) return self.find(scratch, input, from);
         return self.execute(scratch, input, from, false, caps);
     }
 
     pub fn find(self: *const Regex, scratch: *Scratch, input: []const u8, from: usize) ?Span {
-        if (self.run_atom != null) return self.findRun(input, from);
+        if (self.run_fast != null) return self.findRun(input, from, null);
+        if (self.prefix_run != null) return self.findPrefixRun(input, from, null);
         if (self.fixed != null) return self.findFixed(input, from);
-        if (self.suffix_run != null) return self.findSuffixRun(input, from);
+        if (self.suffix_run != null) return self.findSuffixRun(input, from, null);
         if (self.literals.len > 0) return self.findLiteralAlt(input, from);
         if (self.needle != null) return self.findNeedle(scratch, input, from);
         if (!self.prefilter or self.nullable) return self.execute(scratch, input, from, false, null);
@@ -1681,4 +1905,35 @@ test "unicode case folding" {
     const span = re.find(&scratch, "xxПРИВЕТyy", 0).?;
     try std.testing.expectEqual(@as(usize, 2), span.start);
     try std.testing.expectEqual(@as(usize, 14), span.end);
+}
+
+test "prefix and suffix run captures" {
+    var re = try Regex.compile(std.testing.allocator, "const (\\w+)", false);
+    defer re.deinit();
+    var scratch = try Scratch.init(std.testing.allocator, re.prog.len, re.slots);
+    defer scratch.deinit();
+    var caps: [2]usize = undefined;
+    const span = re.findCaptures(&scratch, "xx const foo!!", 0, &caps).?;
+    try std.testing.expectEqual(@as(usize, 3), span.start);
+    try std.testing.expectEqual(@as(usize, 12), span.end);
+    try std.testing.expectEqual(@as(usize, 9), caps[0]);
+    try std.testing.expectEqual(@as(usize, 12), caps[1]);
+
+    var re2 = try Regex.compile(std.testing.allocator, "(\\w+)\\(", false);
+    defer re2.deinit();
+    var scratch2 = try Scratch.init(std.testing.allocator, re2.prog.len, re2.slots);
+    defer scratch2.deinit();
+    var caps2: [2]usize = undefined;
+    const span2 = re2.findCaptures(&scratch2, "xx foo(bar", 0, &caps2).?;
+    try std.testing.expectEqual(@as(usize, 3), span2.start);
+    try std.testing.expectEqual(@as(usize, 7), span2.end);
+    try std.testing.expectEqual(@as(usize, 3), caps2[0]);
+    try std.testing.expectEqual(@as(usize, 6), caps2[1]);
+}
+
+test "adjacent repeated atoms" {
+    const a = (try findOnce("[A-Z][A-Z]+", "x A BC D")).?;
+    try std.testing.expectEqual(@as(usize, 4), a.start);
+    try std.testing.expectEqual(@as(usize, 6), a.end);
+    try std.testing.expectEqual(@as(usize, 1), try countOnce("[A-Z][A-Z]+", "x A BC D"));
 }

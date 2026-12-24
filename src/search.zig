@@ -443,9 +443,9 @@ pub fn replaceAll(allocator: std.mem.Allocator, haystack: []const u8, matcher: *
 
     const group_count: usize = if (compiled.regex) |r| r.num_groups else 0;
     var caps_storage: []usize = &.{};
+    defer if (caps_storage.len > 0) allocator.free(caps_storage);
     if (group_count > 0) {
         caps_storage = try allocator.alloc(usize, group_count * 2);
-        defer allocator.free(caps_storage);
     }
     const caps: []usize = caps_storage;
 
@@ -501,4 +501,27 @@ pub fn replaceAll(allocator: std.mem.Allocator, haystack: []const u8, matcher: *
     try appendBytes(allocator, &out, &dst, tail);
 
     return .{ .output = out[0..dst], .buffer = out, .matches = found };
+}
+
+test "regex captures survive full replacement pass" {
+    const gpa = std.testing.allocator;
+    const pattern = "((b).)([A-Z](1)+\\.)*([9-a]c)+|.?[0-9]";
+    const haystack = "$+ [.|?^\n\\^a(\t1(\\)\t1-_0";
+    var compiled = try Compiled.init(gpa, pattern, false, true);
+    defer compiled.deinit();
+    var matcher = try Matcher.init(gpa, &compiled);
+    defer matcher.deinit();
+    const result = try replaceAll(gpa, haystack, &matcher, "X");
+    defer result.deinit(gpa);
+    try std.testing.expectEqualStrings("$+ [.|?^\n\\^a(X(\\)X-X", result.output);
+    try std.testing.expectEqual(@as(usize, 3), result.matches);
+
+    const group_pattern = "([a-z])([a-z])([a-z])([a-z])([a-z])([a-z])";
+    var grouped = try Compiled.init(gpa, group_pattern, false, true);
+    defer grouped.deinit();
+    var grouped_matcher = try Matcher.init(gpa, &grouped);
+    defer grouped_matcher.deinit();
+    const grouped_result = try replaceAll(gpa, "abcdefgh", &grouped_matcher, "$1$6");
+    defer grouped_result.deinit(gpa);
+    try std.testing.expectEqualStrings("afgh", grouped_result.output);
 }

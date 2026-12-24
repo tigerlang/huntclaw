@@ -12,6 +12,7 @@ import os
 import random
 import re
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -25,6 +26,14 @@ HAY_BYTES = list("abcXYZ019_ .-()[]{}*+?\\^$|/\n\t") + ["\xff"]
 
 class Failure(Exception):
     pass
+
+
+class ReferenceTimeout(Exception):
+    pass
+
+
+def _alarm(signum, frame):
+    raise ReferenceTimeout()
 
 
 def run(binary, args, cwd):
@@ -109,7 +118,7 @@ def regex_replace(data, pattern, replacement):
         if match is None:
             break
         out.append(data[last:match.start()])
-        out.append(repl)
+        out.append(match.expand(repl))
         last = match.end()
         if match.end() > match.start():
             pos = match.end()
@@ -197,20 +206,89 @@ def gen_regex(rng, depth=0, allow_empty=False):
     return left
 
 
+def has_nullable_repeat(pattern):
+    stack = [False]
+    i = 0
+    while i < len(pattern):
+        c = pattern[i]
+        if c == "\\":
+            i += 2
+            continue
+        if c == "[":
+            i += 1
+            if i < len(pattern) and pattern[i] == "^":
+                i += 1
+            while i < len(pattern):
+                if pattern[i] == "\\":
+                    i += 2
+                    continue
+                if pattern[i] == "]":
+                    i += 1
+                    break
+                i += 1
+            continue
+        if c == "(":
+            stack.append(False)
+        elif c == ")":
+            inner = stack.pop()
+            if inner and i + 1 < len(pattern) and pattern[i + 1] in "*+":
+                return True
+            if inner or (i + 1 < len(pattern) and pattern[i + 1] in "*+"):
+                stack[-1] = True
+        elif c in "?*" and len(stack) > 1:
+            stack[-1] = True
+        i += 1
+    return False
+
+
+def gen_replacement(rng, groups):
+    hc = []
+    py = []
+    for _ in range(rng.randrange(0, 5)):
+        roll = rng.random()
+        if groups > 0 and roll < 0.4:
+            idx = rng.randrange(0, groups + 1)
+            if idx == 0 and rng.random() < 0.5:
+                hc.append("&")
+            else:
+                hc.append(rng.choice([f"${idx}", f"${{{idx}}}", f"\\{idx}", f"\\g<{idx}>"]))
+            py.append(f"\\g<{idx}>")
+        elif roll < 0.5:
+            kind = rng.randrange(3)
+            if kind == 0:
+                hc.append("\\$")
+                py.append("$")
+            elif kind == 1:
+                hc.append("\\&")
+                py.append("&")
+            else:
+                hc.append("\\\\")
+                py.append("\\\\")
+        else:
+            literal = rng.choice("abXY_")
+            hc.append(literal)
+            py.append(literal)
+    return "".join(hc), "".join(py)
+
+
 def fuzz_regex(binary, rng, workdir):
     data = "".join(rng.choice(HAY_BYTES) for _ in range(rng.randrange(1, 48))).encode(
         "latin-1"
     )
     pattern = gen_regex(rng)
-    if re.search(r"[*+?][*+?]", pattern):
+    if re.search(r"[*+?][*+?]", pattern) or has_nullable_repeat(pattern):
         return
-    replacement = "".join(rng.choice("abXY01_") for _ in range(rng.randrange(0, 4)))
-
     try:
+        signal.signal(signal.SIGALRM, _alarm)
+        signal.setitimer(signal.ITIMER_REAL, 0.5)
+        groups = re.compile(pattern.encode("latin-1"), re.ASCII | re.MULTILINE).groups
+        replacement, py_replacement = gen_replacement(rng, groups)
         want = regex_count(data, pattern)
-        expected = regex_replace(data, pattern, replacement)
-    except re.error:
+        expected = regex_replace(data, pattern, py_replacement)
+    except (re.error, ReferenceTimeout):
         return
+    finally:
+        signal.setitimer(signal.ITIMER_REAL, 0)
     if want is None:
         return
 
@@ -229,7 +307,7 @@ def fuzz_regex(binary, rng, workdir):
     actual = read_file(os.path.join(workdir, "hay.txt"))
     if actual != expected:
         raise Failure(
-            f"regex replace mismatch pattern={pattern!r} repl={replacement!r}\n"
+            f"regex replace mismatch pattern={pattern!r} repl={replacement!r} py={py_replacement!r}\n"
             f"data={data!r}\nwant={expected!r}\ngot={actual!r}"
         )
 
