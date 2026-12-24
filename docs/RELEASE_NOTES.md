@@ -1,5 +1,15 @@
 # Release Notes
 
+## v1.3.1
+
+- feat: read from stdin when piped or referenced as `-`
+- fix: fold Unicode case in case-insensitive matching
+- feat: capture groups in the regex engine
+- feat: expand regex replacement backreferences (`&`, `$1`, `${1}`, `\1`, `\g<1>`) and reject undefined group references before writing
+- docs: document stdin input, Unicode `-i`, and regex replacements; drop the dev label from `-r`
+- chore: bump to 1.3.1
+
+
 ## v1.3.0
 
 - ci: validate release tags against the source and flake versions before building
