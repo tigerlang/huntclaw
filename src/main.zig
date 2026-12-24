@@ -19,7 +19,7 @@ const usage =
     \\Options:
     \\  -p, --pattern-only    only find matches, do not replace
     \\  -i, --ignore-case     case-insensitive match
-    \\  -r, --regex           treat the pattern as a regex (dev)
+    \\  -r, --regex           treat the pattern as a regex
     \\  -n, --dry-run         show what would change without writing
     \\  -e, --ext <ext>       only process files with this extension (repeatable)
     \\  -q, --quiet           suppress per-file output

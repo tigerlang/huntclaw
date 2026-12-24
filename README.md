@@ -98,12 +98,18 @@ huntclaw <pattern> <replacement> [path...] [options]
 huntclaw -p <pattern> [path...]            (search only, no replace)
 ```
 
+Paths may include `-` to read from standard input. With no paths, piped
+standard input is searched instead of the current directory. In replace mode
+the rewritten stream is written to stdout without status lines.
+
 Examples:
 
 ```
 huntclaw TODO FIXME src/                  # replace TODO with FIXME under src/
 huntclaw -p "unwrap()" src/               # just count/list matches
 huntclaw -i hello Hello .                 # case-insensitive replace
+huntclaw -i привет Привет .               # Unicode case-insensitive replace
+printf 'hello\n' | huntclaw -p hello      # search standard input
 huntclaw -n oldname newname .             # dry run, no writes
 huntclaw -e rs -e toml old new .          # only .rs and .toml files
 huntclaw -q foo bar .                     # suppress per-file output
@@ -116,6 +122,7 @@ huntclaw -r -p '\d+' src/                 # regex search for numbers
 huntclaw -r '^old' 'new' .                # regex replace at line starts
 huntclaw -r -p '(TODO|FIXME)' .           # regex alternation
 huntclaw -r '\bfoo\b' bar .               # replace whole-word regex matches
+huntclaw -r '(\w+) (\w+)' '$2 $1' .       # regex replace with capture references
 ```
 
 Options:
@@ -123,8 +130,8 @@ Options:
 | Flag | Meaning |
 |---|---|
 | `-p, --pattern-only` | search only, don't replace |
-| `-i, --ignore-case` | case-insensitive match |
-| `-r, --regex` | treat the pattern as a regex (dev) |
+| `-i, --ignore-case` | case-insensitive match (Unicode-aware literals) |
+| `-r, --regex` | treat the pattern as a regex |
 | `-n, --dry-run` | report what would change, write nothing |
 | `-e, --ext <ext>` | restrict to files with this extension (repeatable) |
 | `-q, --quiet` | suppress per-file lines, keep the summary |
@@ -142,9 +149,9 @@ huntclaw skips binary files automatically and ignores `.git`, `node_modules`,
 `.zig-cache`, `zig-out`, `target`, `.svn`, `.hg` when walking directories
 unless `-n-s-l`/`--no-skip-list` is set. Matching is literal substring
 matching by default — that's part of why it's fast. `-r`/`--regex` opts into
-the dev regex engine described below.
+the regex engine described below.
 
-## Regex (dev)
+## Regex
 
 `-r`/`--regex` switches the pattern from literal substring matching to a
 small engine covering the seven constructs used by nearly all one-line search
@@ -159,8 +166,16 @@ patterns:
 - `\d`, `\w`, `\s` (plus `\D`, `\W`, `\S`) — ASCII digit, word, and
   whitespace classes; a backslash also escapes any metacharacter
 
-Matching is ASCII. Patterns compile to a Thompson NFA and run on a Pike VM,
-so there is no backtracking and no pathological blow-up. Common shapes take
+Regex replacements expand capture references: `&` and `$0`/`\0` insert the
+whole match, while `$1`, `${1}`, `\1`, and `\g<1>` insert the corresponding
+group. `$$` inserts a literal `$`; a backslash escapes `$`, `\`, and `&`.
+Referencing a group that the pattern does not define is rejected before any
+file is written.
+
+Pattern syntax and character classes are byte-oriented (ASCII). `-i` folds
+Unicode letters when matching literal patterns and regex literals. Patterns
+compile to a Thompson NFA and run on a Pike VM, so there is no backtracking and
+no pathological blow-up. Common shapes take
 dedicated fast paths: single-class repetition (`\w+`, `[A-Z]+`), fixed-length
 patterns (`T.RGET`, `^TARGET`), suffix runs (`\w+\(`), and literal
 alternations. Everything else is narrowed with a first-byte set before the VM
