@@ -1,5 +1,14 @@
 # Release Notes
 
+## v1.3.2
+
+- ci: fetch the dev branch only when validating a dev tag
+- perf: capture-aware regex fast paths for repeated atoms, literal-prefix runs, and suffix runs
+- fix: keep replacement capture storage alive for the full pass so `$n` backreferences never disappear in optimized builds
+- test: extend the differential fuzzer to cover replacement backreferences
+- chore: bump to 1.3.2
+
+
 ## v1.3.1
 
 - feat: read from stdin when piped or referenced as `-`
