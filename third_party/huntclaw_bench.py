@@ -1,4 +1,4 @@
-import subprocess, time, statistics, shutil, os, sys, random
+import argparse, subprocess, time, statistics, shutil, os, sys, random
 from collections import defaultdict
 
 HC = os.environ.get(
@@ -71,6 +71,18 @@ def bench_replace(name, setup, cmd, n=15, warmup=3, shell=False, verify=None):
           f"max={result['max']:8.2f}  mean={result['mean']:8.2f}  sd={result['stdev']:6.2f}  (n={n}){flag}")
     return result
 
+def build_captures_dataset():
+    os.makedirs(f"{BASE}/captures", exist_ok=True)
+    rng = random.Random(2027)
+    names = ["alpha", "bravo", "count", "delta", "engine", "falcon", "gamma", "harbor", "indigo", "joker", "kilo", "lima"]
+    with open(f"{BASE}/captures/data.txt", "w") as f:
+        for i in range(350000):
+            a = rng.choice(names)
+            b = rng.choice(names)
+            c = rng.choice(names)
+            f.write(f"const {a}_{i % 128:03d} = {b}_fn({c}_{i % 64:02d}, {i});\n")
+
+
 def build_datasets():
     for sub in ["large", "manyfiles", "sparse", "dense"]:
         os.makedirs(f"{BASE}/{sub}", exist_ok=True)
@@ -101,6 +113,8 @@ def build_datasets():
     with open(f"{BASE}/dense/data.txt", "w") as f:
         for _ in range(230000):
             f.write("TARGET one TARGET two TARGET three TARGET four TARGET\n")
+
+    build_captures_dataset()
 
 def occurrence_count(path, pattern="TARGET"):
     with open(path) as f:
@@ -242,6 +256,51 @@ def run_replace(rows):
     r = bench_replace("sed -i", setup_dense, ["sed", "-i", "s/TARGET/REPLACED/g", f"{BASE}/dense/data_r.txt"], verify=verify_dense)
     rows.append(("replace-dense", "GNU sed", r["min"]))
 
+def run_captures(rows):
+    print("=" * 100)
+    print("CAPTURE REGEX FAST PATHS")
+    print("=" * 100)
+
+    data = f"{BASE}/captures/data.txt"
+    dst = f"{BASE}/captures/data_r.txt"
+    lines = 350000
+
+    def setup():
+        shutil.copyfile(data, dst)
+
+    def verify_prefix():
+        out = open(dst).read()
+        return out.count("let ") == lines and "const " not in out
+
+    def verify_suffix():
+        out = open(dst).read()
+        return out.count("_fn (") == lines and "_fn(" not in out
+
+    print("\n-- captures: search const (\\w+) --")
+    r = bench("huntclaw -r -p -q", [HC, "-r", "-p", "-q", r"const (\w+)", data])
+    rows.append(("capture-search-prefix", "huntclaw", r["min"]))
+    r = bench("ripgrep --count-matches", [RG, "--null-data", "--no-unicode", "--count-matches", r"const (\w+)", data])
+    rows.append(("capture-search-prefix", "ripgrep", r["min"]))
+
+    print("\n-- captures: replace const (\\w+) -> let $1 --")
+    r = bench_replace("huntclaw", setup, [HC, "-r", "-q", r"const (\w+)", "let $1", dst], verify=verify_prefix)
+    rows.append(("capture-replace-prefix", "huntclaw", r["min"]))
+    r = bench_replace("GNU sed", setup, ["sed", "-i", "-E", r"s/const (\w+)/let \1/g", dst], verify=verify_prefix)
+    rows.append(("capture-replace-prefix", "GNU sed", r["min"]))
+
+    print("\n-- captures: search (\\w+)\\( --")
+    r = bench("huntclaw -r -p -q", [HC, "-r", "-p", "-q", r"(\w+)\(", data])
+    rows.append(("capture-search-suffix", "huntclaw", r["min"]))
+    r = bench("ripgrep --count-matches", [RG, "--null-data", "--no-unicode", "--count-matches", r"(\w+)\(", data])
+    rows.append(("capture-search-suffix", "ripgrep", r["min"]))
+
+    print("\n-- captures: replace (\\w+)\\( -> $1 ( --")
+    r = bench_replace("huntclaw", setup, [HC, "-r", "-q", r"(\w+)\(", "$1 (", dst], verify=verify_suffix)
+    rows.append(("capture-replace-suffix", "huntclaw", r["min"]))
+    r = bench_replace("GNU sed", setup, ["sed", "-i", "-E", r"s/(\w+)\(/\1 (/g", dst], verify=verify_suffix)
+    rows.append(("capture-replace-suffix", "GNU sed", r["min"]))
+
+
 def print_leaderboard(rows):
     print("=" * 100)
     print("LEADERBOARD")
@@ -260,6 +319,10 @@ def print_leaderboard(rows):
         "regex-dot": "regex wildcard",
         "regex-alt": "regex alternation",
         "regex-anchor": "regex line anchor",
+        "capture-search-prefix": "capture search const (\\w+)",
+        "capture-replace-prefix": "capture replace const (\\w+)",
+        "capture-search-suffix": "capture search (\\w+)\\(",
+        "capture-replace-suffix": "capture replace (\\w+)\\(",
     }
     order = list(labels.keys())
 
@@ -283,15 +346,24 @@ def print_leaderboard(rows):
         print(f"  {tool:12s} {c}")
 
 def main():
+    ap = argparse.ArgumentParser(description="Benchmark huntclaw")
+    ap.add_argument("--only-captures", action="store_true", help="run only the capture regex scenarios")
+    args = ap.parse_args()
+
     if os.path.exists(BASE):
         shutil.rmtree(BASE)
     os.makedirs(BASE)
-    build_datasets()
-
     rows = []
-    run_search(rows)
-    run_regex(rows)
-    run_replace(rows)
+
+    if args.only_captures:
+        build_captures_dataset()
+        run_captures(rows)
+    else:
+        build_datasets()
+        run_search(rows)
+        run_regex(rows)
+        run_replace(rows)
+        run_captures(rows)
     print_leaderboard(rows)
 
     shutil.rmtree(BASE)
