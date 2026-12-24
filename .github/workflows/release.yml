@@ -47,10 +47,11 @@ jobs:
             exit 1
           fi
 
-          git fetch --no-tags origin master:refs/remotes/origin/master dev:refs/remotes/origin/dev
+          git fetch --no-tags origin master:refs/remotes/origin/master
           target_sha=$(git rev-parse "HEAD^{commit}")
 
           if [ "$is_dev" = "1" ]; then
+            git fetch --no-tags origin dev:refs/remotes/origin/dev
             if ! git merge-base --is-ancestor "$target_sha" origin/dev; then
               echo "dev tag $TAG must point to a commit on the dev branch"
               exit 1
