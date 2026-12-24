@@ -80,12 +80,16 @@ Full methodology and raw numbers are reproducible: generate the datasets
 described in the table, run each tool with warmup, take the minimum of
 several runs. Run `third_party/huntclaw_bench.py` yourself to check these numbers on
 your own machine — pass `RIPGREP_BIN`/`GREP_BIN`/`HUNTCLAW_BIN` env vars if
-those binaries aren't on your PATH under their usual names.
+those binaries aren't on your PATH under their usual names. Add
+`--only-captures` to run just the capture regex scenarios.
 
 ## Fuzzing
 
 `third_party/huntclaw_fuzz.py` compares literal and regex search/replace
-against Python reference implementations and checks the CLI for crashes:
+against Python reference implementations and checks the CLI for crashes.
+Regex replacement cases include `&`, `$n`, `${n}`, `\n`, `\g<n>`, and escaped
+literals; patterns that depend on Python-specific nullable-repeat semantics
+are skipped because regex engines differ on those edge cases:
 
 ```
 python3 third_party/huntclaw_fuzz.py --iterations 300
@@ -176,10 +180,13 @@ Pattern syntax and character classes are byte-oriented (ASCII). `-i` folds
 Unicode letters when matching literal patterns and regex literals. Patterns
 compile to a Thompson NFA and run on a Pike VM, so there is no backtracking and
 no pathological blow-up. Common shapes take
-dedicated fast paths: single-class repetition (`\w+`, `[A-Z]+`), fixed-length
-patterns (`T.RGET`, `^TARGET`), suffix runs (`\w+\(`), and literal
-alternations. Everything else is narrowed with a first-byte set before the VM
-runs.
+dedicated fast paths: single-class repetition (`\w+`, `[A-Z]+`), adjacent
+runs with a required minimum (`[A-Z][A-Z]+`), fixed-length patterns (`T.RGET`,
+`^TARGET`), prefix runs (`const (\w+)`), suffix runs (`\w+\(`, `(\w+)\(`),
+and literal alternations. These paths also extract capture groups when they
+cover every group in the pattern; patterns with additional groups fall back to
+the Pike VM so replacement backreferences stay correct. Everything else is
+narrowed with a first-byte set before the VM runs.
 
 Regex search, same datasets and methodology as the table above, best of 25:
 
@@ -195,6 +202,23 @@ huntclaw is faster on word-token, uppercase-run, wildcard, and sparse anchored
 searches; ripgrep is faster on literal alternation. The literal path remains
 the fastest option.
 
+**Capture-aware regex fast paths** on the script's generated `captures`
+dataset (350,000 code-like lines, 16.16 MB, 350,000 matches per pattern; best
+of 25 search runs and best of 15 replace runs; ripgrep 16.0.0 and GNU sed
+4.10):
+
+| Operation | huntclaw | ripgrep | GNU sed |
+|---|---|---|---|
+| search `const (\w+)` | 40.64 | 79.54 | — |
+| replace `const (\w+)` → `let $1` | 121.11 | — | 1816.51 |
+| search `(\w+)\(` | 34.62 | 67.83 | — |
+| replace `(\w+)\(` → `$1 (` | 131.88 | — | 3504.62 |
+
+Both replace scenarios extract and reuse a capture group across every line.
+The prefix-run and suffix-run fast paths keep those rewrites in one pass
+instead of falling back to the Pike VM, and run `python3
+third_party/huntclaw_bench.py --only-captures` to reproduce the table.
+
 ## How it's fast
 
 - Boyer-Moore-Horspool skip table for the scalar fallback, so mismatches
@@ -205,6 +229,9 @@ the fastest option.
   candidate found inside one vector is checked before moving to the next,
   so a run of false positives doesn't force a rescan.
 - Read-only searches map larger files instead of copying them into a heap buffer.
+- Capture-aware fast paths extract groups for repeated atoms, literal-prefix
+  runs, and suffix runs without dropping into the Pike VM; patterns with
+  additional groups still use the VM.
 - Single-pass replace: output is built directly with a growable buffer
   instead of scanning once to count matches and again to build the result.
 - Files are read with one stat and one sized allocation instead of a
